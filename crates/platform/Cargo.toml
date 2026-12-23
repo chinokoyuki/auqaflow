@@ -1,0 +1,12 @@
+[package]
+name = "auqaflow-platform"
+description = "Windows named pipe transport, peer identity and logon session helpers for auqaflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

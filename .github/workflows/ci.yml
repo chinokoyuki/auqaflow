@@ -16,9 +16,23 @@ concurrency:
 jobs:
   rust-windows:
     runs-on: windows-latest
+    # This repository uses SHA-256 object format; make git init (used by checkout) create SHA-256 repos.
+    env:
+      GIT_DEFAULT_HASH: sha256
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Verify checked out commit matches event commit
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          $actual = git rev-parse HEAD
+          Write-Output "checked out commit: $actual (expected event commit: $env:EXPECTED_SHA)"
+          if ($actual -ne $env:EXPECTED_SHA) {
+            throw "Checked out commit $actual does not match event commit $env:EXPECTED_SHA"
+          }
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -41,6 +55,9 @@ jobs:
 
       - name: Run tests offline
         run: cargo test --workspace --locked --offline
+
+      - name: Check generated protocol artifacts
+        run: cargo run --locked -p auqaflow-protocol --bin export-protocol-types -- --check
 
       - name: Build release binaries and libraries
         run: cargo build --workspace --locked --release
