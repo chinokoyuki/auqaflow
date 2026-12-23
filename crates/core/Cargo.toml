@@ -1,0 +1,8 @@
+[package]
+name = "auqaflow-core"
+description = "Domain model types and provider and credential ports for auqaflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]

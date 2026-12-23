@@ -1,0 +1,12 @@
+[package]
+name = "auqaflow-application"
+description = "Use cases and run orchestration for auqaflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+auqaflow-core = { path = "../core" }
+
+[dev-dependencies]
+auqaflow-providers = { path = "../providers" }

@@ -1,0 +1,9 @@
+[package]
+name = "auqaflow-providers"
+description = "Model provider adapters for auqaflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+auqaflow-core = { path = "../core" }

@@ -1,0 +1,14 @@
+# Local planning and review records
+/docs/
+
+# Rust build outputs
+/target/
+
+# Frontend dependencies and build outputs
+node_modules/
+/apps/desktop/dist/
+
+# Secrets and machine-local configuration
+.env
+.env.*
+!.env.example
