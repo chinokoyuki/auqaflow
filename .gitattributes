@@ -1,0 +1,3 @@
+# Protocol generation checks compare the exact UTF-8 output bytes.
+/packages/client-ts/protocol.schema.json text eol=lf
+/packages/client-ts/wire-types.ts text eol=lf
