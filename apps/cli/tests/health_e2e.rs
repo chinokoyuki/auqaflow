@@ -17,6 +17,25 @@ use tokio::time::timeout;
 
 static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
 
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let n = NEXT_TEST.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("health-e2e-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn unique_endpoint(label: &str) -> String {
     let n = NEXT_TEST.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -37,7 +56,7 @@ fn daemon_exe() -> PathBuf {
         .join("auqaflowd.exe")
 }
 
-fn spawn_cli(endpoint: &str, idle_grace_ms: u64) -> Command {
+fn spawn_cli(endpoint: &str, idle_grace_ms: u64, data_dir: &std::path::Path) -> Command {
     let mut cmd = Command::new(cli_exe());
     cmd.args([
         "health",
@@ -49,6 +68,8 @@ fn spawn_cli(endpoint: &str, idle_grace_ms: u64) -> Command {
         &idle_grace_ms.to_string(),
         "--startup-timeout-ms",
         "10000",
+        "--data-dir",
+        data_dir.to_str().expect("utf8 data dir"),
         "--json",
     ])
     .stdin(Stdio::null())
@@ -126,6 +147,7 @@ impl Drop for DetachedDaemonGuard {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_concurrent_cli_processes_share_one_daemon_then_idle_exits() {
+    let data_tmp = TempDir::new();
     assert!(
         daemon_exe().is_file(),
         "auqaflowd.exe must be built next to CLI"
@@ -133,8 +155,8 @@ async fn two_concurrent_cli_processes_share_one_daemon_then_idle_exits() {
     let endpoint = unique_endpoint("two-cli");
     let guard = DetachedDaemonGuard::new();
 
-    let mut c1 = spawn_cli(&endpoint, 700);
-    let mut c2 = spawn_cli(&endpoint, 700);
+    let mut c1 = spawn_cli(&endpoint, 700, data_tmp.path());
+    let mut c2 = spawn_cli(&endpoint, 700, data_tmp.path());
 
     let (r1, r2) = tokio::join!(
         timeout(
@@ -181,6 +203,7 @@ async fn two_concurrent_cli_processes_share_one_daemon_then_idle_exits() {
         endpoint: endpoint.clone(),
         daemon_path: daemon_exe(),
         startup_timeout: Duration::from_millis(300),
+        data_dir: Some(data_tmp.path().to_path_buf()),
         ..ClientOptions::default()
     };
     assert!(DaemonClient::connect_existing(&opts).await.is_err());
@@ -188,6 +211,7 @@ async fn two_concurrent_cli_processes_share_one_daemon_then_idle_exits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn competing_daemon_binaries_produce_single_active_daemon_and_reconnect_works() {
+    let data_tmp = TempDir::new();
     let endpoint = unique_endpoint("race");
     let idle_ms = "3000";
 
@@ -202,6 +226,8 @@ async fn competing_daemon_binaries_produce_single_active_daemon_and_reconnect_wo
             idle_ms,
             "--incomplete-frame-timeout-ms",
             "2000",
+            "--data-dir",
+            data_tmp.path().to_str().unwrap(),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -234,13 +260,14 @@ async fn competing_daemon_binaries_produce_single_active_daemon_and_reconnect_wo
         startup_timeout: Duration::from_secs(5),
         request_timeout: Duration::from_secs(2),
         idle_grace: Duration::from_millis(3000),
+        data_dir: Some(data_tmp.path().to_path_buf()),
         ..ClientOptions::default()
     };
 
     let (r1, r2, cli_out) = tokio::join!(
         DaemonClient::connect_or_start(&opts),
         DaemonClient::connect_or_start(&opts),
-        spawn_cli(&endpoint, 3000)
+        spawn_cli(&endpoint, 3000, data_tmp.path())
             .spawn()
             .unwrap()
             .wait_with_output(),
@@ -279,13 +306,21 @@ async fn competing_daemon_binaries_produce_single_active_daemon_and_reconnect_wo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connected_client_keeps_daemon_alive_past_idle_grace() {
+    let data_tmp = TempDir::new();
     let endpoint = unique_endpoint("stay-alive");
     let mut cmd = Command::new(daemon_exe());
-    cmd.args(["--endpoint", &endpoint, "--idle-grace-ms", "250"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    cmd.args([
+        "--endpoint",
+        &endpoint,
+        "--idle-grace-ms",
+        "250",
+        "--data-dir",
+        data_tmp.path().to_str().unwrap(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
     let mut guard = ChildGuard::new(cmd.spawn().unwrap());
 
     let opts = ClientOptions {
@@ -294,6 +329,7 @@ async fn connected_client_keeps_daemon_alive_past_idle_grace() {
         startup_timeout: Duration::from_secs(5),
         request_timeout: Duration::from_secs(2),
         idle_grace: Duration::from_millis(250),
+        data_dir: Some(data_tmp.path().to_path_buf()),
         ..ClientOptions::default()
     };
 
@@ -318,9 +354,14 @@ async fn connected_client_keeps_daemon_alive_past_idle_grace() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_endpoint_and_missing_daemon_fail_within_configured_bounds() {
+    let data_tmp = TempDir::new();
     let endpoint = unique_endpoint("stale");
     let logon = current_logon_session().unwrap();
-    let pipe = pipe_name(&endpoint, logon.luid);
+    let pipe = pipe_name(
+        &endpoint,
+        logon.luid,
+        &auqaflow_platform::canonical_store_dir(data_tmp.path()).unwrap(),
+    );
     let security = PipeSecurity::for_logon_sid(&logon.logon_sid).unwrap();
 
     let mut held_servers = Vec::new();
@@ -334,6 +375,7 @@ async fn stale_endpoint_and_missing_daemon_fail_within_configured_bounds() {
         daemon_path: daemon_exe(),
         startup_timeout: Duration::from_millis(450),
         request_timeout: Duration::from_millis(200),
+        data_dir: Some(data_tmp.path().to_path_buf()),
         ..ClientOptions::default()
     };
     // Fake server in test process has a different executable image -> peer check rejects it immediately.
@@ -350,6 +392,8 @@ async fn stale_endpoint_and_missing_daemon_fail_within_configured_bounds() {
         daemon_exe().to_str().unwrap(),
         "--startup-timeout-ms",
         "400",
+        "--data-dir",
+        data_tmp.path().to_str().unwrap(),
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
@@ -362,11 +406,18 @@ async fn stale_endpoint_and_missing_daemon_fail_within_configured_bounds() {
 
     // A competing real daemon exits promptly with EXIT_ALREADY_RUNNING and never serves a second instance.
     let mut dcmd = Command::new(daemon_exe());
-    dcmd.args(["--endpoint", &endpoint, "--idle-grace-ms", "5000"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    dcmd.args([
+        "--endpoint",
+        &endpoint,
+        "--idle-grace-ms",
+        "5000",
+        "--data-dir",
+        data_tmp.path().to_str().unwrap(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
     let mut dguard = ChildGuard::new(dcmd.spawn().unwrap());
     let status = dguard.wait(Duration::from_secs(3)).await;
     assert_eq!(status.code(), Some(EXIT_ALREADY_RUNNING));
@@ -389,6 +440,7 @@ async fn stale_endpoint_and_missing_daemon_fail_within_configured_bounds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn detached_client_started_daemon_still_exits_cleanly() {
+    let data_tmp = TempDir::new();
     let endpoint = unique_endpoint("client-spawn");
     let guard = DetachedDaemonGuard::new();
     let opts = ClientOptions {
@@ -397,6 +449,7 @@ async fn detached_client_started_daemon_still_exits_cleanly() {
         startup_timeout: Duration::from_secs(8),
         request_timeout: Duration::from_secs(2),
         idle_grace: Duration::from_millis(400),
+        data_dir: Some(data_tmp.path().to_path_buf()),
         ..ClientOptions::default()
     };
     let mut client = DaemonClient::connect_or_start(&opts).await.unwrap();
@@ -418,6 +471,7 @@ async fn detached_client_started_daemon_still_exits_cleanly() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_daemon_binary_spawn_error_surfaces_immediately() {
+    let data_tmp = TempDir::new();
     let endpoint = unique_endpoint("bad-exe");
     let dir = std::env::temp_dir().join(format!(
         "aq002-bad-exe-{}-{}",
@@ -436,6 +490,7 @@ async fn invalid_daemon_binary_spawn_error_surfaces_immediately() {
         daemon_path: fake_exe,
         startup_timeout: Duration::from_secs(8),
         request_timeout: Duration::from_secs(1),
+        data_dir: Some(data_tmp.path().to_path_buf()),
         ..ClientOptions::default()
     };
     let start = tokio::time::Instant::now();

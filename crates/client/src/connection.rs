@@ -47,6 +47,16 @@ impl RpcConnection {
         method: &str,
         params: Option<Value>,
     ) -> Result<T, ClientError> {
+        self.call_with_timeout(method, params, self.request_timeout)
+            .await
+    }
+
+    pub async fn call_with_timeout<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<T, ClientError> {
         if self.unusable {
             return Err(ClientError::ConnectionUnusable);
         }
@@ -58,7 +68,7 @@ impl RpcConnection {
         let bytes = request.to_bytes().map_err(ClientError::Encode)?;
         let frame = encode_frame(&bytes, self.max_frame_bytes)?;
 
-        match tokio::time::timeout(self.request_timeout, self.writer.write_all(&frame)).await {
+        match tokio::time::timeout(timeout, self.writer.write_all(&frame)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 self.unusable = true;
@@ -70,7 +80,7 @@ impl RpcConnection {
             }
         }
 
-        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut read_buf = vec![0u8; 16 * 1024];
 
         loop {

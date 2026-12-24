@@ -7,6 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 auqaflow-core = { path = "../core" }
+tokio = { workspace = true }
 
 [dev-dependencies]
-auqaflow-providers = { path = "../providers" }
+auqaflow-providers = { workspace = true }
+auqaflow-storage = { workspace = true }
+rusqlite = { workspace = true }

@@ -17,6 +17,9 @@ pub const INTERNAL_ERROR: i64 = -32603;
 pub const NOT_INITIALIZED: i64 = -32001;
 pub const VERSION_MISMATCH: i64 = -32002;
 pub const ALREADY_INITIALIZED: i64 = -32003;
+pub const NOT_FOUND: i64 = -32004;
+pub const CONFLICT: i64 = -32005;
+pub const INVALID_CURSOR: i64 = -32006;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]

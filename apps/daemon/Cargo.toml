@@ -6,9 +6,14 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+auqaflow-core = { workspace = true }
+auqaflow-application = { workspace = true }
+auqaflow-providers = { workspace = true }
+auqaflow-storage = { workspace = true }
 auqaflow-protocol = { workspace = true }
 auqaflow-platform = { workspace = true }
 clap = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 

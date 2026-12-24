@@ -1,5 +1,53 @@
 {
   "$defs": {
+    "EventInfo": {
+      "properties": {
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event_type": {
+          "type": "string"
+        },
+        "message_content": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message_role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/RunStateWire"
+        }
+      },
+      "required": [
+        "run_id",
+        "seq",
+        "event_type",
+        "state",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
     "HealthParams": {
       "type": "object"
     },
@@ -103,6 +151,41 @@
         "process_id",
         "capabilities",
         "limits"
+      ],
+      "type": "object"
+    },
+    "MessageInfo": {
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "message_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "role": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_id",
+        "session_id",
+        "role",
+        "content",
+        "created_at_ms"
       ],
       "type": "object"
     },
@@ -257,6 +340,458 @@
         "id"
       ],
       "type": "object"
+    },
+    "RunCancelParams": {
+      "properties": {
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RunCancelResult": {
+      "properties": {
+        "run": {
+          "$ref": "#/$defs/RunInfo"
+        }
+      },
+      "required": [
+        "run"
+      ],
+      "type": "object"
+    },
+    "RunGetParams": {
+      "properties": {
+        "messages_offset": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RunGetResult": {
+      "properties": {
+        "has_more_messages": {
+          "type": "boolean"
+        },
+        "messages": {
+          "items": {
+            "$ref": "#/$defs/MessageInfo"
+          },
+          "type": "array"
+        },
+        "messages_next_offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run": {
+          "$ref": "#/$defs/RunInfo"
+        }
+      },
+      "required": [
+        "run",
+        "messages",
+        "has_more_messages"
+      ],
+      "type": "object"
+    },
+    "RunInfo": {
+      "properties": {
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "finished_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_event_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "request_key": {
+          "type": "string"
+        },
+        "result_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "started_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/RunStateWire"
+        },
+        "stop_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "session_id",
+        "request_key",
+        "prompt",
+        "state",
+        "created_at_ms",
+        "last_event_seq"
+      ],
+      "type": "object"
+    },
+    "RunStartParams": {
+      "properties": {
+        "prompt": {
+          "type": "string"
+        },
+        "request_key": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "step_delay_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "steps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session_id",
+        "request_key",
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "RunStartResult": {
+      "properties": {
+        "created": {
+          "type": "boolean"
+        },
+        "run": {
+          "$ref": "#/$defs/RunInfo"
+        }
+      },
+      "required": [
+        "run",
+        "created"
+      ],
+      "type": "object"
+    },
+    "RunStateWire": {
+      "enum": [
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "interrupted"
+      ],
+      "type": "string"
+    },
+    "RunSubscribeParams": {
+      "properties": {
+        "after_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_wait_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "after_seq"
+      ],
+      "type": "object"
+    },
+    "RunSubscribeResult": {
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/$defs/EventInfo"
+          },
+          "type": "array"
+        },
+        "has_more": {
+          "type": "boolean"
+        },
+        "next_cursor": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "tail_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "events",
+        "next_cursor",
+        "tail_seq",
+        "has_more"
+      ],
+      "type": "object"
+    },
+    "SessionCreateParams": {
+      "properties": {
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace_id"
+      ],
+      "type": "object"
+    },
+    "SessionGetParams": {
+      "properties": {
+        "messages_offset": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "runs_offset": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionGetResult": {
+      "properties": {
+        "has_more_messages": {
+          "type": "boolean"
+        },
+        "has_more_runs": {
+          "type": "boolean"
+        },
+        "messages": {
+          "items": {
+            "$ref": "#/$defs/MessageInfo"
+          },
+          "type": "array"
+        },
+        "messages_next_offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "runs": {
+          "items": {
+            "$ref": "#/$defs/RunInfo"
+          },
+          "type": "array"
+        },
+        "runs_next_offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/SessionInfo"
+        }
+      },
+      "required": [
+        "session",
+        "runs",
+        "messages",
+        "has_more_runs",
+        "has_more_messages"
+      ],
+      "type": "object"
+    },
+    "SessionInfo": {
+      "properties": {
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "workspace_id",
+        "title",
+        "created_at_ms",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
+    "SessionListParams": {
+      "properties": {
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "workspace_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SessionListResult": {
+      "properties": {
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/SessionInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sessions"
+      ],
+      "type": "object"
+    },
+    "WorkspaceInfo": {
+      "properties": {
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace_id",
+        "display_name",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
+    "WorkspaceOpenParams": {
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -287,6 +822,70 @@
       },
       "result": {
         "$ref": "#/$defs/InitializeResult"
+      }
+    },
+    "run.cancel": {
+      "params": {
+        "$ref": "#/$defs/RunCancelParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RunCancelResult"
+      }
+    },
+    "run.get": {
+      "params": {
+        "$ref": "#/$defs/RunGetParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RunGetResult"
+      }
+    },
+    "run.start": {
+      "params": {
+        "$ref": "#/$defs/RunStartParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RunStartResult"
+      }
+    },
+    "run.subscribe": {
+      "params": {
+        "$ref": "#/$defs/RunSubscribeParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RunSubscribeResult"
+      }
+    },
+    "session.create": {
+      "params": {
+        "$ref": "#/$defs/SessionCreateParams"
+      },
+      "result": {
+        "$ref": "#/$defs/SessionInfo"
+      }
+    },
+    "session.get": {
+      "params": {
+        "$ref": "#/$defs/SessionGetParams"
+      },
+      "result": {
+        "$ref": "#/$defs/SessionGetResult"
+      }
+    },
+    "session.list": {
+      "params": {
+        "$ref": "#/$defs/SessionListParams"
+      },
+      "result": {
+        "$ref": "#/$defs/SessionListResult"
+      }
+    },
+    "workspace.open": {
+      "params": {
+        "$ref": "#/$defs/WorkspaceOpenParams"
+      },
+      "result": {
+        "$ref": "#/$defs/WorkspaceInfo"
       }
     }
   },

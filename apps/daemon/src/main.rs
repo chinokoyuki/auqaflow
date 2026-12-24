@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -15,6 +16,9 @@ struct Args {
 
     #[arg(long, default_value_t = 5_000)]
     incomplete_frame_timeout_ms: u64,
+
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -24,6 +28,7 @@ async fn main() -> ExitCode {
         endpoint: args.endpoint,
         idle_grace: Duration::from_millis(args.idle_grace_ms),
         incomplete_frame_timeout: Duration::from_millis(args.incomplete_frame_timeout_ms),
+        data_dir: args.data_dir,
         ..DaemonConfig::default()
     };
 
@@ -36,6 +41,10 @@ async fn main() -> ExitCode {
         Err(DaemonError::AlreadyRunning) => {
             eprintln!("auqaflowd: another daemon instance is already serving this endpoint");
             ExitCode::from(auqaflow_daemon::EXIT_ALREADY_RUNNING as u8)
+        }
+        Err(DaemonError::StoreLocked) => {
+            eprintln!("auqaflowd: data directory is already supervised by another live daemon");
+            ExitCode::from(auqaflow_daemon::EXIT_STORE_LOCKED as u8)
         }
         Err(error) => {
             eprintln!("auqaflowd: fatal error: {error}");

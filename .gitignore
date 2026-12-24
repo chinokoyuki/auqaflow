@@ -12,3 +12,10 @@ node_modules/
 .env
 .env.*
 !.env.example
+
+# SQLite runtime files (never commit local state stores)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3

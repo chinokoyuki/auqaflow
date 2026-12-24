@@ -499,3 +499,150 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     }
     normalize(a) == normalize(b)
 }
+
+pub fn spawn_detached_process(exe_path: &std::path::Path, args: &[String]) -> io::Result<u32> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
+        EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    };
+
+    let raw_str = exe_path
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "executable path not UTF-8"))?;
+    let exe_str = raw_str;
+    let exe_wide: Vec<u16> = exe_str.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut all_args = Vec::with_capacity(args.len() + 1);
+    all_args.push(exe_str.to_owned());
+    all_args.extend(args.iter().cloned());
+    let command_line = all_args
+        .iter()
+        .map(|arg| quote_windows_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut cmd_wide: Vec<u16> = command_line
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    let null_in = std::fs::OpenOptions::new().read(true).open("NUL")?;
+    let null_out = std::fs::OpenOptions::new().write(true).open("NUL")?;
+    let null_err = std::fs::OpenOptions::new().write(true).open("NUL")?;
+    let handles: [windows_sys::Win32::Foundation::HANDLE; 3] = [
+        null_in.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+        null_out.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+        null_err.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+    ];
+    for handle in handles {
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    let mut list_size = 0usize;
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut list_size);
+    }
+    if list_size == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let words = list_size.div_ceil(std::mem::size_of::<usize>());
+    let mut list_buf = vec![0usize; words];
+    let list_ptr = list_buf.as_mut_ptr().cast::<c_void>() as LPPROC_THREAD_ATTRIBUTE_LIST;
+    let ok = unsafe { InitializeProcThreadAttributeList(list_ptr, 1, 0, &mut list_size) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
+    impl Drop for AttrListGuard {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteProcThreadAttributeList(self.0);
+            }
+        }
+    }
+    let _attr_guard = AttrListGuard(list_ptr);
+
+    let ok = unsafe {
+        UpdateProcThreadAttribute(
+            list_ptr,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_ptr().cast::<c_void>(),
+            std::mem::size_of_val(&handles),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = handles[0];
+    si.StartupInfo.hStdOutput = handles[1];
+    si.StartupInfo.hStdError = handles[2];
+    si.lpAttributeList = list_ptr;
+
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        CreateProcessW(
+            exe_wide.as_ptr(),
+            cmd_wide.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+            std::ptr::null(),
+            std::ptr::null(),
+            (&raw const si.StartupInfo)
+                as *const windows_sys::Win32::System::Threading::STARTUPINFOW,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    for handle in [pi.hProcess, pi.hThread] {
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+    Ok(pi.dwProcessId)
+}
+
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            out.push_str(&"\\".repeat(backslashes * 2 + 1));
+            out.push('"');
+            backslashes = 0;
+        } else {
+            if backslashes > 0 {
+                out.push_str(&"\\".repeat(backslashes));
+                backslashes = 0;
+            }
+            out.push(ch);
+        }
+    }
+    if backslashes > 0 {
+        out.push_str(&"\\".repeat(backslashes * 2));
+    }
+    out.push('"');
+    out
+}

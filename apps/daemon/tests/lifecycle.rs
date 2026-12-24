@@ -16,13 +16,52 @@ use tokio::sync::oneshot;
 
 static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
 
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let n = NEXT_TEST.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("lifecycle-{label}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn test_endpoint(label: &str) -> String {
     let n = NEXT_TEST.fetch_add(1, Ordering::Relaxed);
     format!("daemon-lib-{label}-{}-{n}", std::process::id())
 }
 
+async fn open_raw_retry(
+    pipe: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match open_pipe_client(pipe) {
+            Ok(client) => return Ok(client),
+            Err(error) => {
+                let retryable = error.raw_os_error() == Some(231)
+                    || error.kind() == std::io::ErrorKind::NotFound;
+                if !retryable || tokio::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
 async fn open_initialized(pipe: &str) -> RpcConnection {
-    let raw = open_pipe_client(pipe).expect("raw pipe client opens");
+    let raw = open_raw_retry(pipe).await.expect("raw pipe client opens");
     let mut conn = RpcConnection::new(raw, MAX_FRAME_BYTES, Duration::from_secs(2));
     let result: Value = conn
         .call(
@@ -40,9 +79,14 @@ async fn open_initialized(pipe: &str) -> RpcConnection {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn controlled_shutdown_and_idle_shutdown_work_without_long_sleeps() {
+    let data_tmp = TempDir::new("db");
     let endpoint = test_endpoint("shutdown");
     let logon = current_logon_session().unwrap();
-    let pipe = pipe_name(&endpoint, logon.luid);
+    let pipe = pipe_name(
+        &endpoint,
+        logon.luid,
+        &auqaflow_platform::canonical_store_dir(data_tmp.path()).unwrap(),
+    );
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(run_until(
@@ -51,6 +95,7 @@ async fn controlled_shutdown_and_idle_shutdown_work_without_long_sleeps() {
             idle_grace: Duration::from_secs(30),
             incomplete_frame_timeout: Duration::from_secs(30),
             accept_workers: 4,
+            data_dir: Some(data_tmp.path().to_path_buf()),
         },
         async move {
             let _ = shutdown_rx.await;
@@ -116,6 +161,7 @@ async fn controlled_shutdown_and_idle_shutdown_work_without_long_sleeps() {
             idle_grace: Duration::from_millis(150),
             incomplete_frame_timeout: Duration::from_millis(300),
             accept_workers: 4,
+            data_dir: Some(data_tmp.path().to_path_buf()),
         },
         std::future::pending::<()>(),
     )
@@ -127,9 +173,14 @@ async fn controlled_shutdown_and_idle_shutdown_work_without_long_sleeps() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn malformed_clients_and_stalled_frames_do_not_break_service() {
+    let data_tmp = TempDir::new("db");
     let endpoint = test_endpoint("malformed");
     let logon = current_logon_session().unwrap();
-    let pipe = pipe_name(&endpoint, logon.luid);
+    let pipe = pipe_name(
+        &endpoint,
+        logon.luid,
+        &auqaflow_platform::canonical_store_dir(data_tmp.path()).unwrap(),
+    );
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(run_until(
@@ -138,6 +189,7 @@ async fn malformed_clients_and_stalled_frames_do_not_break_service() {
             idle_grace: Duration::from_secs(30),
             incomplete_frame_timeout: Duration::from_millis(200),
             accept_workers: 8,
+            data_dir: Some(data_tmp.path().to_path_buf()),
         },
         async move {
             let _ = shutdown_rx.await;
@@ -158,7 +210,7 @@ async fn malformed_clients_and_stalled_frames_do_not_break_service() {
     drop(initial_conn);
 
     {
-        let mut raw = open_pipe_client(&pipe).unwrap();
+        let mut raw = open_raw_retry(&pipe).await.unwrap();
         raw.write_all(&u32::MAX.to_le_bytes()).await.unwrap();
         let mut buf = vec![0u8; 4096];
         let read = tokio::time::timeout(Duration::from_secs(2), raw.read(&mut buf))
@@ -178,7 +230,7 @@ async fn malformed_clients_and_stalled_frames_do_not_break_service() {
     }
 
     {
-        let mut raw = open_pipe_client(&pipe).unwrap();
+        let mut raw = open_raw_retry(&pipe).await.unwrap();
         for bad in [vec![0xffu8, 0xfeu8], b"{broken".to_vec()] {
             raw.write_all(&encode_frame(&bad, MAX_FRAME_BYTES).unwrap())
                 .await
@@ -200,7 +252,7 @@ async fn malformed_clients_and_stalled_frames_do_not_break_service() {
     }
 
     {
-        let mut raw = open_pipe_client(&pipe).unwrap();
+        let mut raw = open_raw_retry(&pipe).await.unwrap();
         let req = RpcRequest::new(
             auqaflow_protocol::RequestId::Number(1),
             "health",
@@ -222,7 +274,7 @@ async fn malformed_clients_and_stalled_frames_do_not_break_service() {
     }
 
     {
-        let mut raw = open_pipe_client(&pipe).unwrap();
+        let mut raw = open_raw_retry(&pipe).await.unwrap();
         raw.write_all(&[0x10, 0x00]).await.unwrap();
         let mut one = [0u8; 1];
         let start = tokio::time::Instant::now();
@@ -235,7 +287,7 @@ async fn malformed_clients_and_stalled_frames_do_not_break_service() {
     }
 
     {
-        let raw = open_pipe_client(&pipe).unwrap();
+        let raw = open_raw_retry(&pipe).await.unwrap();
         let mut conn = RpcConnection::new(raw, MAX_FRAME_BYTES, Duration::from_secs(2));
         let err = conn
             .call::<Value>(
@@ -263,9 +315,14 @@ async fn malformed_clients_and_stalled_frames_do_not_break_service() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drip_fed_frame_hits_absolute_deadline_while_healthy_client_works() {
+    let data_tmp = TempDir::new("db");
     let endpoint = test_endpoint("drip");
     let logon = current_logon_session().unwrap();
-    let pipe = pipe_name(&endpoint, logon.luid);
+    let pipe = pipe_name(
+        &endpoint,
+        logon.luid,
+        &auqaflow_platform::canonical_store_dir(data_tmp.path()).unwrap(),
+    );
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(run_until(
@@ -274,6 +331,7 @@ async fn drip_fed_frame_hits_absolute_deadline_while_healthy_client_works() {
             idle_grace: Duration::from_secs(30),
             incomplete_frame_timeout: Duration::from_millis(200),
             accept_workers: 8,
+            data_dir: Some(data_tmp.path().to_path_buf()),
         },
         async move {
             let _ = shutdown_rx.await;
@@ -291,7 +349,7 @@ async fn drip_fed_frame_hits_absolute_deadline_while_healthy_client_works() {
     .await
     .expect("healthy client initialized");
 
-    let drip_client = open_pipe_client(&pipe).unwrap();
+    let drip_client = open_raw_retry(&pipe).await.unwrap();
     let (mut drip_reader, mut drip_writer) = tokio::io::split(drip_client);
     let header = (4096u32).to_le_bytes();
     drip_writer.write_all(&header).await.unwrap();

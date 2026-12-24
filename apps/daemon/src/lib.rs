@@ -1,21 +1,31 @@
+mod dispatch;
+
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use auqaflow_application::RunService;
+use auqaflow_core::StorageError;
 use auqaflow_platform::{
-    PipeSecurity, create_pipe_server, current_logon_session, pipe_name, verify_pipe_client_peer,
+    PipeSecurity, canonical_store_dir, create_pipe_server, current_logon_session, default_data_dir,
+    pipe_name, verify_pipe_client_peer,
 };
 use auqaflow_protocol::{
-    FrameDecoder, INVALID_REQUEST, MAX_FRAME_BYTES, ProtocolLimits, ProtocolSession,
-    RpcErrorObject, RpcRequest, RpcResponse, ServerIdentity, encode_frame,
+    FrameDecoder, HEALTH_METHOD, INITIALIZE_METHOD, INVALID_REQUEST, MAX_FRAME_BYTES,
+    ProtocolLimits, ProtocolSession, RpcErrorObject, RpcRequest, RpcResponse, ServerIdentity,
+    encode_frame,
 };
+use auqaflow_providers::MockProvider;
+use auqaflow_storage::SqliteStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 pub const EXIT_ALREADY_RUNNING: i32 = 10;
+pub const EXIT_STORE_LOCKED: i32 = 11;
 
 const DUPLICATE_INSTANCE_ERRORS: [i32; 3] = [5, 183, 231];
 
@@ -27,6 +37,7 @@ pub struct DaemonConfig {
     pub idle_grace: Duration,
     pub incomplete_frame_timeout: Duration,
     pub accept_workers: usize,
+    pub data_dir: Option<PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -36,6 +47,7 @@ impl Default for DaemonConfig {
             idle_grace: Duration::from_secs(10),
             incomplete_frame_timeout: Duration::from_secs(5),
             accept_workers: 8,
+            data_dir: None,
         }
     }
 }
@@ -43,6 +55,7 @@ impl Default for DaemonConfig {
 #[derive(Debug)]
 pub enum DaemonError {
     AlreadyRunning,
+    StoreLocked,
     Io(io::Error),
     Task(String),
 }
@@ -51,6 +64,9 @@ impl std::fmt::Display for DaemonError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AlreadyRunning => f.write_str("a daemon is already serving this endpoint"),
+            Self::StoreLocked => {
+                f.write_str("store data directory is already owned by another live daemon")
+            }
             Self::Io(error) => write!(f, "daemon I/O error: {error}"),
             Self::Task(message) => write!(f, "daemon task error: {message}"),
         }
@@ -104,8 +120,16 @@ where
         .await
         .map_err(|error| DaemonError::Task(error.to_string()))??;
     let security = Arc::new(PipeSecurity::for_logon_sid(&logon.logon_sid)?);
-    let pipe = pipe_name(&config.endpoint, logon.luid);
 
+    let data_dir_raw = match &config.data_dir {
+        Some(path) => path.clone(),
+        None => default_data_dir().map_err(DaemonError::Io)?,
+    };
+    let data_dir = tokio::task::spawn_blocking(move || canonical_store_dir(&data_dir_raw))
+        .await
+        .map_err(|error| DaemonError::Task(error.to_string()))?
+        .map_err(DaemonError::Io)?;
+    let pipe = pipe_name(&config.endpoint, logon.luid, &data_dir);
     let bootstrap = match create_pipe_server(&pipe, &security, true) {
         Ok(server) => server,
         Err(error)
@@ -115,6 +139,26 @@ where
         }
         Err(error) => return Err(DaemonError::Io(error)),
     };
+    let store = match SqliteStore::open(data_dir).await {
+        Ok(store) => Arc::new(store),
+        Err(StorageError::StoreLocked) => {
+            drop(bootstrap);
+            return Err(DaemonError::StoreLocked);
+        }
+        Err(error) => {
+            drop(bootstrap);
+            return Err(DaemonError::Task(error.to_string()));
+        }
+    };
+    let service = Arc::new(RunService::new(
+        Arc::clone(&store),
+        Arc::new(MockProvider::new()),
+        store.commit_watch(),
+    ));
+    service
+        .recover_interrupted()
+        .await
+        .map_err(|error| DaemonError::Task(error.to_string()))?;
 
     let worker_count = config.accept_workers.clamp(2, 64);
     let (incoming_tx, mut incoming_rx) = mpsc::channel::<NamedPipeServer>(worker_count * 2);
@@ -152,11 +196,12 @@ where
             incomplete_frame_timeout_ms: config.incomplete_frame_timeout.as_millis() as u64,
         },
     });
-
     let (close_tx, close_rx) = watch::channel(false);
     let live_connections = Arc::new(AtomicUsize::new(0));
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut active_tasks = 0usize;
+    let mut active_runs_rx = service.active_runs_watch();
+    let mut degraded_exit = false;
 
     tokio::pin!(shutdown);
     let idle_sleep = tokio::time::sleep(config.idle_grace);
@@ -165,33 +210,35 @@ where
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
-            _ = &mut idle_sleep, if active_tasks == 0 => {
-                if active_tasks != 0 || !incoming_rx.is_empty() {
+            _ = &mut idle_sleep, if active_tasks == 0 && !service.has_pending_work() => {
+                if active_tasks != 0 || !incoming_rx.is_empty() || service.has_pending_work() {
                     idle_sleep.as_mut().reset(tokio::time::Instant::now() + config.idle_grace);
                     continue;
                 }
                 break;
             }
+            _ = active_runs_rx.changed() => {
+                if service.is_degraded() {
+                    degraded_exit = true;
+                    break;
+                }
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + config.idle_grace);
+            }
             incoming = incoming_rx.recv() => {
                 match incoming {
                     Some(server) => {
-                        let identity = Arc::clone(&identity);
+                        let deps = ConnectionDeps {
+                            identity: Arc::clone(&identity),
+                            expected_luid: logon.luid,
+                            incomplete_timeout: config.incomplete_frame_timeout,
+                            started_at,
+                            service: Arc::clone(&service),
+                        };
                         let close_rx = close_rx.clone();
                         let live = Arc::clone(&live_connections);
-                        let expected_luid = logon.luid;
-                        let incomplete_timeout = config.incomplete_frame_timeout;
                         active_tasks += 1;
                         tasks.spawn(async move {
-                            handle_connection(
-                                server,
-                                identity,
-                                expected_luid,
-                                incomplete_timeout,
-                                close_rx,
-                                live,
-                                started_at,
-                            )
-                            .await;
+                            handle_connection(server, deps, close_rx, live).await;
                         });
                     }
                     None => break,
@@ -208,6 +255,7 @@ where
     }
 
     let _ = close_tx.send(true);
+    let run_shutdown = service.shutdown_runs_checked().await;
     drop(incoming_rx);
     for handle in &accept_guard.0 {
         handle.abort();
@@ -220,6 +268,25 @@ where
     })
     .await;
     tasks.abort_all();
+    // Always stop and join the single-writer thread before releasing the store lock so
+    // a new supervisor cannot share the database with leftover local tasks.
+    let store_shutdown = store.shutdown().await;
+
+    if let Err(error) = run_shutdown {
+        return Err(DaemonError::Task(format!(
+            "run shutdown did not drain cleanly before writer stop: {error}"
+        )));
+    }
+    if degraded_exit || service.is_degraded() {
+        return Err(DaemonError::Task(
+            "run supervision entered a degraded lifecycle state".to_owned(),
+        ));
+    }
+    if let Err(error) = store_shutdown {
+        return Err(DaemonError::Task(format!(
+            "storage shutdown failed: {error}"
+        )));
+    }
     Ok(())
 }
 
@@ -253,15 +320,27 @@ async fn run_accept_worker(
     }
 }
 
-async fn handle_connection(
-    server: NamedPipeServer,
+struct ConnectionDeps {
     identity: Arc<ServerIdentity>,
     expected_luid: u64,
     incomplete_timeout: Duration,
+    started_at: Instant,
+    service: Arc<RunService<SqliteStore>>,
+}
+
+async fn handle_connection(
+    server: NamedPipeServer,
+    deps: ConnectionDeps,
     mut close_rx: watch::Receiver<bool>,
     live_connections: Arc<AtomicUsize>,
-    started_at: Instant,
 ) {
+    let ConnectionDeps {
+        identity,
+        expected_luid,
+        incomplete_timeout,
+        started_at,
+        service,
+    } = deps;
     if verify_pipe_client_peer(&server, expected_luid)
         .await
         .is_err()
@@ -329,7 +408,10 @@ async fn handle_connection(
                 Ok(Some(payload)) => {
                     frame_deadline = None;
                     let response = match RpcRequest::parse(&payload) {
-                        Ok(request) => {
+                        Ok(request)
+                            if request.method == INITIALIZE_METHOD
+                                || request.method == HEALTH_METHOD =>
+                        {
                             let uptime_ms =
                                 started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
                             let snapshot = auqaflow_protocol::HealthSnapshot {
@@ -340,6 +422,15 @@ async fn handle_connection(
                                 .unwrap_or(u32::MAX),
                             };
                             session.handle_request(&request, &identity, snapshot)
+                        }
+                        Ok(request) => {
+                            tokio::select! {
+                                response = dispatch::dispatch_service_request(&session, &service, &request) => response,
+                                changed = close_rx.changed() => {
+                                    let _ = changed;
+                                    return;
+                                }
+                            }
                         }
                         Err(error) => RpcResponse::failure(error.id, error.error),
                     };
@@ -374,11 +465,29 @@ async fn send_response(
     response: &RpcResponse,
     max_frame: u32,
 ) -> bool {
-    let Ok(bytes) = response.to_bytes() else {
-        return false;
-    };
-    let Ok(frame) = encode_frame(&bytes, max_frame) else {
-        return false;
+    let frame = match response
+        .to_bytes()
+        .ok()
+        .and_then(|bytes| encode_frame(&bytes, max_frame).ok())
+    {
+        Some(frame) => frame,
+        None => {
+            let fallback = RpcResponse::failure(
+                response.id.clone(),
+                RpcErrorObject::new(
+                    auqaflow_protocol::INVALID_PARAMS,
+                    "response exceeds maximum frame size; request a smaller page",
+                    None,
+                ),
+            );
+            let Ok(bytes) = fallback.to_bytes() else {
+                return false;
+            };
+            let Ok(frame) = encode_frame(&bytes, max_frame) else {
+                return false;
+            };
+            frame
+        }
     };
     matches!(
         tokio::time::timeout(Duration::from_secs(5), writer.write_all(&frame)).await,

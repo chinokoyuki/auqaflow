@@ -1,13 +1,18 @@
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use auqaflow_platform::{
-    current_logon_session, open_pipe_client, pipe_name, verify_pipe_server_peer,
+    canonical_store_dir, current_logon_session, default_data_dir, open_pipe_client, pipe_name,
+    verify_pipe_server_peer,
 };
 use auqaflow_protocol::{
     HealthResult, INITIALIZE_METHOD, InitializeParams, InitializeResult, MAX_FRAME_BYTES,
-    PROTOCOL_VERSION_1_0,
+    PROTOCOL_VERSION_1_1, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_START_METHOD,
+    RUN_SUBSCRIBE_METHOD, RunCancelParams, RunCancelResult, RunGetParams, RunGetResult,
+    RunStartParams, RunStartResult, RunSubscribeParams, RunSubscribeResult, SESSION_CREATE_METHOD,
+    SESSION_GET_METHOD, SESSION_LIST_METHOD, SessionCreateParams, SessionGetParams,
+    SessionGetResult, SessionInfo, SessionListParams, SessionListResult, WORKSPACE_OPEN_METHOD,
+    WorkspaceInfo, WorkspaceOpenParams,
 };
 use serde_json::json;
 
@@ -22,6 +27,7 @@ pub struct ClientOptions {
     pub idle_grace: Duration,
     pub incomplete_frame_timeout_ms: u64,
     pub max_spawn_attempts: u32,
+    pub data_dir: Option<PathBuf>,
 }
 
 impl Default for ClientOptions {
@@ -34,6 +40,7 @@ impl Default for ClientOptions {
             idle_grace: Duration::from_secs(10),
             incomplete_frame_timeout_ms: 5_000,
             max_spawn_attempts: 4,
+            data_dir: None,
         }
     }
 }
@@ -69,6 +76,102 @@ impl DaemonClient {
     pub async fn close(self) {
         self.connection.close().await;
     }
+
+    pub async fn workspace_open(
+        &mut self,
+        params: WorkspaceOpenParams,
+    ) -> Result<WorkspaceInfo, ClientError> {
+        self.connection
+            .call(
+                WORKSPACE_OPEN_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn session_create(
+        &mut self,
+        params: SessionCreateParams,
+    ) -> Result<SessionInfo, ClientError> {
+        self.connection
+            .call(
+                SESSION_CREATE_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn session_list(
+        &mut self,
+        params: SessionListParams,
+    ) -> Result<SessionListResult, ClientError> {
+        self.connection
+            .call(
+                SESSION_LIST_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn session_get(
+        &mut self,
+        params: SessionGetParams,
+    ) -> Result<SessionGetResult, ClientError> {
+        self.connection
+            .call(
+                SESSION_GET_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn run_start(
+        &mut self,
+        params: RunStartParams,
+    ) -> Result<RunStartResult, ClientError> {
+        self.connection
+            .call(
+                RUN_START_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn run_get(&mut self, params: RunGetParams) -> Result<RunGetResult, ClientError> {
+        self.connection
+            .call(
+                RUN_GET_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn run_cancel(
+        &mut self,
+        params: RunCancelParams,
+    ) -> Result<RunCancelResult, ClientError> {
+        self.connection
+            .call(
+                RUN_CANCEL_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn run_subscribe(
+        &mut self,
+        params: RunSubscribeParams,
+    ) -> Result<RunSubscribeResult, ClientError> {
+        let timeout =
+            Duration::from_millis(params.max_wait_ms.unwrap_or(1_000).min(10_000) + 3_000);
+        self.connection
+            .call_with_timeout(
+                RUN_SUBSCRIBE_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+                timeout,
+            )
+            .await
+    }
 }
 
 async fn connect(options: &ClientOptions, allow_spawn: bool) -> Result<DaemonClient, ClientError> {
@@ -92,11 +195,33 @@ async fn connect(options: &ClientOptions, allow_spawn: bool) -> Result<DaemonCli
                 ))
             })?;
 
+        let raw_data_dir = match &options.data_dir {
+            Some(dir) => dir.clone(),
+            None => default_data_dir().map_err(ClientError::Io)?,
+        };
+        let canonical_data_dir =
+            tokio::task::spawn_blocking(move || canonical_store_dir(&raw_data_dir))
+                .await
+                .map_err(|error| ClientError::Io(std::io::Error::other(error.to_string())))?
+                .map_err(|error| {
+                    ClientError::InvalidConfiguration(format!(
+                        "data directory cannot be canonicalized: {error}"
+                    ))
+                })?;
+
         let logon = tokio::task::spawn_blocking(current_logon_session)
             .await
             .map_err(|error| ClientError::Io(std::io::Error::other(error.to_string())))??;
-        let pipe = pipe_name(&options.endpoint, logon.luid);
-        connect_loop(options, allow_spawn, &pipe, &canonical_daemon, logon.luid).await
+        let pipe = pipe_name(&options.endpoint, logon.luid, &canonical_data_dir);
+        connect_loop(
+            options,
+            allow_spawn,
+            &pipe,
+            &canonical_daemon,
+            logon.luid,
+            &canonical_data_dir,
+        )
+        .await
     };
 
     match tokio::time::timeout(startup_timeout, inner).await {
@@ -117,6 +242,7 @@ async fn connect_loop(
     pipe: &str,
     canonical_daemon: &Path,
     expected_luid: u64,
+    canonical_data_dir: &Path,
 ) -> Result<DaemonClient, ClientError> {
     let mut spawn_attempts = 0u32;
 
@@ -132,7 +258,7 @@ async fn connect_loop(
                         let mut connection =
                             RpcConnection::new(stream, MAX_FRAME_BYTES, handshake_timeout);
                         let params = InitializeParams {
-                            protocol_version: PROTOCOL_VERSION_1_0,
+                            protocol_version: PROTOCOL_VERSION_1_1,
                             client_name: format!("auqaflow-client-{}", env!("CARGO_PKG_VERSION")),
                             capabilities: None,
                         };
@@ -175,7 +301,7 @@ async fn connect_loop(
                 }
                 if allow_spawn && spawn_attempts < options.max_spawn_attempts {
                     spawn_attempts += 1;
-                    spawn_daemon(options, canonical_daemon).await?;
+                    spawn_daemon(options, canonical_daemon, canonical_data_dir).await?;
                 }
             }
         }
@@ -184,30 +310,26 @@ async fn connect_loop(
     }
 }
 
-async fn spawn_daemon(options: &ClientOptions, canonical_daemon: &Path) -> Result<(), ClientError> {
-    let mut command = std::process::Command::new(canonical_daemon);
-    command
-        .arg("--endpoint")
-        .arg(&options.endpoint)
-        .arg("--idle-grace-ms")
-        .arg(options.idle_grace.as_millis().max(1).to_string())
-        .arg("--incomplete-frame-timeout-ms")
-        .arg(options.incomplete_frame_timeout_ms.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
+async fn spawn_daemon(
+    options: &ClientOptions,
+    canonical_daemon: &Path,
+    canonical_data_dir: &Path,
+) -> Result<(), ClientError> {
+    let args = vec![
+        "--endpoint".to_owned(),
+        options.endpoint.clone(),
+        "--idle-grace-ms".to_owned(),
+        options.idle_grace.as_millis().max(1).to_string(),
+        "--incomplete-frame-timeout-ms".to_owned(),
+        options.incomplete_frame_timeout_ms.to_string(),
+        "--data-dir".to_owned(),
+        canonical_data_dir.to_string_lossy().into_owned(),
+    ];
+    let daemon_path = canonical_daemon.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let child = command.spawn().map_err(ClientError::Io)?;
-        drop(child);
-        Ok(())
+        auqaflow_platform::spawn_detached_process(&daemon_path, &args)
+            .map(|_pid| ())
+            .map_err(ClientError::Io)
     })
     .await
     .map_err(|error| ClientError::Io(std::io::Error::other(error.to_string())))?

@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use auqaflow_platform::{
@@ -26,7 +26,7 @@ async fn pipe_dacl_is_restricted_to_logon_sid_and_accepts_local_client() {
     );
 
     let endpoint = unique_endpoint("acl-test");
-    let name = pipe_name(&endpoint, info.luid);
+    let name = pipe_name(&endpoint, info.luid, Path::new(r"C:\aq-pipe-test-store"));
     let security = PipeSecurity::for_logon_sid(&info.logon_sid).unwrap();
     let server = create_pipe_server(&name, &security, true).unwrap();
 
@@ -54,7 +54,7 @@ async fn pipe_dacl_is_restricted_to_logon_sid_and_accepts_local_client() {
 async fn first_pipe_instance_flag_blocks_duplicate_owner() {
     let info = current_logon_session().unwrap();
     let endpoint = unique_endpoint("first-instance-test");
-    let name = pipe_name(&endpoint, info.luid);
+    let name = pipe_name(&endpoint, info.luid, Path::new(r"C:\aq-pipe-test-store"));
     let security = PipeSecurity::for_logon_sid(&info.logon_sid).unwrap();
 
     let first = create_pipe_server(&name, &security, true).unwrap();
@@ -71,7 +71,7 @@ async fn first_pipe_instance_flag_blocks_duplicate_owner() {
 async fn peer_checks_match_and_reject_wrong_session_or_binary() {
     let info = current_logon_session().unwrap();
     let endpoint = unique_endpoint("peer-check-test");
-    let name = pipe_name(&endpoint, info.luid);
+    let name = pipe_name(&endpoint, info.luid, Path::new(r"C:\aq-pipe-test-store"));
     let security = PipeSecurity::for_logon_sid(&info.logon_sid).unwrap();
 
     let server = create_pipe_server(&name, &security, true).unwrap();
@@ -106,4 +106,57 @@ async fn peer_checks_match_and_reject_wrong_session_or_binary() {
         .await
         .is_err()
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn pipe_store_identity_distinguishes_unicode_fold_collisions_and_unifies_aliases() {
+    let base = std::env::temp_dir().join(format!(
+        "auqaflow-pipe-id-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+
+    let info = current_logon_session().unwrap();
+    let name_precomposed = base.join("\u{130}");
+    let name_decomposed = base.join("i\u{307}");
+    std::fs::create_dir(&name_precomposed).unwrap();
+    std::fs::create_dir(&name_decomposed).unwrap();
+
+    let canon_a = auqaflow_platform::canonical_store_dir(&name_precomposed).unwrap();
+    let canon_b = auqaflow_platform::canonical_store_dir(&name_decomposed).unwrap();
+
+    if canon_a.to_string_lossy().to_lowercase() == canon_b.to_string_lossy().to_lowercase() {
+        assert_ne!(
+            pipe_name("ep", info.luid, &canon_a),
+            pipe_name("ep", info.luid, &canon_b),
+            "distinct directory objects that fold identically must map to distinct pipes"
+        );
+        assert_ne!(canon_a, canon_b);
+    }
+
+    let mixed_case = name_precomposed.join("..").join("\u{130}");
+    let canon_mixed = std::fs::canonicalize(&mixed_case).unwrap();
+    assert_eq!(
+        pipe_name("ep", info.luid, &canon_a),
+        pipe_name("ep", info.luid, &canon_mixed),
+        "same directory object via path alias must map to the same pipe"
+    );
+
+    let alias_dir = base.join("CaseAliasStore");
+    std::fs::create_dir(&alias_dir).unwrap();
+    let alias_lower = PathBuf::from(alias_dir.to_string_lossy().to_lowercase());
+    let canon_alias = auqaflow_platform::canonical_store_dir(&alias_dir).unwrap();
+    let canon_alias_lower = auqaflow_platform::canonical_store_dir(&alias_lower).unwrap();
+    assert_eq!(
+        pipe_name("ep", info.luid, &canon_alias),
+        pipe_name("ep", info.luid, &canon_alias_lower),
+        "case-only spelling variants of one directory must map to the same pipe"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }

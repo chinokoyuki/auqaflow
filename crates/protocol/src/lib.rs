@@ -1,19 +1,30 @@
 mod codegen;
 mod envelope;
 mod framing;
+mod runs;
 mod session;
 mod types;
 
 pub use codegen::{GeneratedArtifacts, generate_artifacts};
 pub use envelope::{
-    ALREADY_INITIALIZED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION,
-    METHOD_NOT_FOUND, NOT_INITIALIZED, PARSE_ERROR, RequestError, RequestId, ResponseError,
-    RpcErrorObject, RpcRequest, RpcResponse, VERSION_MISMATCH, params_value,
+    ALREADY_INITIALIZED, CONFLICT, INTERNAL_ERROR, INVALID_CURSOR, INVALID_PARAMS, INVALID_REQUEST,
+    JSONRPC_VERSION, METHOD_NOT_FOUND, NOT_FOUND, NOT_INITIALIZED, PARSE_ERROR, RequestError,
+    RequestId, ResponseError, RpcErrorObject, RpcRequest, RpcResponse, VERSION_MISMATCH,
+    params_value,
 };
 pub use framing::{FrameDecoder, FrameError, encode_frame, write_frame};
+pub use runs::{
+    EventInfo, MessageInfo, RunCancelParams, RunCancelResult, RunGetParams, RunGetResult, RunInfo,
+    RunStartParams, RunStartResult, RunStateWire, RunSubscribeParams, RunSubscribeResult,
+    SessionCreateParams, SessionGetParams, SessionGetResult, SessionInfo, SessionListParams,
+    SessionListResult, WorkspaceInfo, WorkspaceOpenParams,
+};
 pub use session::{HealthSnapshot, ProtocolSession, ServerIdentity};
 pub use types::{
-    CAP_HEALTH, DEFAULT_MAX_FRAME_BYTES, HEALTH_METHOD, HealthParams, HealthResult, HealthStatus,
-    INITIALIZE_METHOD, InitializeParams, InitializeResult, MAX_FRAME_BYTES, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PROTOCOL_VERSION_1_0, ProtocolLimits, ProtocolVersion, SERVER_CAPABILITIES,
+    CAP_EVENTS, CAP_HEALTH, CAP_RUN, CAP_SESSION, CAP_WORKSPACE, DEFAULT_MAX_FRAME_BYTES,
+    HEALTH_METHOD, HealthParams, HealthResult, HealthStatus, INITIALIZE_METHOD, InitializeParams,
+    InitializeResult, MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PROTOCOL_VERSION_1_0,
+    PROTOCOL_VERSION_1_1, ProtocolLimits, ProtocolVersion, RUN_CANCEL_METHOD, RUN_GET_METHOD,
+    RUN_START_METHOD, RUN_SUBSCRIBE_METHOD, SERVER_CAPABILITIES, SESSION_CREATE_METHOD,
+    SESSION_GET_METHOD, SESSION_LIST_METHOD, WORKSPACE_OPEN_METHOD,
 };

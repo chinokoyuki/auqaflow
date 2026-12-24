@@ -1,0 +1,11 @@
+[package]
+name = "auqaflow-storage"
+description = "SQLite persistence adapter with a supervised single-writer thread for auqaflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+auqaflow-core = { workspace = true }
+rusqlite = { workspace = true }
+tokio = { workspace = true }

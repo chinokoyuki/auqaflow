@@ -6,6 +6,7 @@ members = [
     "crates/protocol",
     "crates/platform",
     "crates/client",
+    "crates/storage",
     "apps/daemon",
     "apps/cli",
 ]
@@ -22,6 +23,7 @@ serde_json = "1.0.150"
 schemars = "1.2.3"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync", "signal", "process"] }
 clap = { version = "4.6.10", features = ["derive"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -35,7 +37,10 @@ windows-sys = { version = "0.101.0", features = [
 ] }
 
 auqaflow-core = { path = "crates/core" }
+auqaflow-application = { path = "crates/application" }
+auqaflow-providers = { path = "crates/providers" }
 auqaflow-protocol = { path = "crates/protocol" }
 auqaflow-platform = { path = "crates/platform" }
 auqaflow-client = { path = "crates/client" }
 auqaflow-daemon = { path = "apps/daemon" }
+auqaflow-storage = { path = "crates/storage" }

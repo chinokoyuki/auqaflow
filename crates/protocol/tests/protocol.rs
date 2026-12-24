@@ -72,7 +72,10 @@ fn string_request_ids_and_capabilities_negotiate() {
     let resp = session.handle_request(&req, &identity(), Default::default());
     assert_eq!(resp.id, Some(RequestId::String("req-alpha".to_owned())));
     let result: InitializeResult = serde_json::from_value(resp.result.unwrap()).unwrap();
-    assert_eq!(result.protocol_version, PROTOCOL_VERSION_1_0);
+    assert_eq!(
+        result.protocol_version,
+        ProtocolVersion::new(1, auqaflow_protocol::PROTOCOL_MINOR)
+    );
     assert_eq!(result.capabilities, vec!["health".to_owned()]);
 }
 
@@ -362,4 +365,110 @@ fn response_schema_and_typescript_exclude_opposite_member() {
     let ts = &artifacts.typescript;
     assert!(ts.contains("error?: never;"), "{ts}");
     assert!(ts.contains("result?: never;"), "{ts}");
+}
+
+#[test]
+fn protocol_1_1_capabilities_negotiate_and_1_0_client_gates_methods() {
+    let mut session_11 = auqaflow_protocol::ProtocolSession::new();
+    let req_11 = RpcRequest::new(
+        RequestId::Number(1),
+        "initialize",
+        Some(json!({
+            "protocol_version": { "major": 1, "minor": 1 },
+            "client_name": "client-1.1"
+        })),
+    );
+    let resp_11 = session_11.handle_request(
+        &req_11,
+        &identity(),
+        auqaflow_protocol::HealthSnapshot::default(),
+    );
+    let init_11: InitializeResult = serde_json::from_value(resp_11.result.unwrap()).unwrap();
+    assert_eq!(init_11.protocol_version, ProtocolVersion::new(1, 1));
+    assert!(session_11.supports_v11_methods());
+    for cap in ["health", "workspace", "session", "run", "events"] {
+        assert!(
+            init_11.capabilities.iter().any(|c| c == cap),
+            "missing {cap}"
+        );
+    }
+
+    let mut session_10 = auqaflow_protocol::ProtocolSession::new();
+    let resp_10 = session_10.handle_request(
+        &init_request(2, PROTOCOL_VERSION_1_0),
+        &identity(),
+        auqaflow_protocol::HealthSnapshot::default(),
+    );
+    let init_10: InitializeResult = serde_json::from_value(resp_10.result.unwrap()).unwrap();
+    assert_eq!(init_10.protocol_version, PROTOCOL_VERSION_1_0);
+    assert!(!session_10.supports_v11_methods());
+}
+
+#[test]
+fn protocol_1_0_does_not_advertise_1_1_only_features() {
+    let id = identity();
+    let health = auqaflow_protocol::HealthSnapshot::default();
+
+    let mut s10 = auqaflow_protocol::ProtocolSession::new();
+    let r = s10.handle_request(&init_request(1, PROTOCOL_VERSION_1_0), &id, health);
+    let init: InitializeResult = serde_json::from_value(r.result.unwrap()).unwrap();
+    assert_eq!(init.capabilities, vec!["health".to_owned()]);
+    assert!(!s10.supports_v11_methods());
+
+    let mut s10f = auqaflow_protocol::ProtocolSession::new();
+    let rf = s10f.handle_request(
+        &RpcRequest::new(
+            RequestId::Number(2),
+            "initialize",
+            Some(json!({
+                "protocol_version": { "major": 1, "minor": 0 },
+                "client_name": "c10",
+                "capabilities": ["health", "run", "workspace", "session", "events"]
+            })),
+        ),
+        &id,
+        health,
+    );
+    let init_f: InitializeResult = serde_json::from_value(rf.result.unwrap()).unwrap();
+    assert_eq!(init_f.capabilities, vec!["health".to_owned()]);
+
+    let mut s11f = auqaflow_protocol::ProtocolSession::new();
+    let r11f = s11f.handle_request(
+        &RpcRequest::new(
+            RequestId::Number(3),
+            "initialize",
+            Some(json!({
+                "protocol_version": { "major": 1, "minor": 1 },
+                "client_name": "c11",
+                "capabilities": ["run"]
+            })),
+        ),
+        &id,
+        health,
+    );
+    let init_11f: InitializeResult = serde_json::from_value(r11f.result.unwrap()).unwrap();
+    assert_eq!(init_11f.protocol_version, ProtocolVersion::new(1, 1));
+    assert_eq!(init_11f.capabilities, vec!["run".to_owned()]);
+    assert!(s11f.supports_v11_methods());
+
+    let mut s_future = auqaflow_protocol::ProtocolSession::new();
+    let rfut = s_future.handle_request(
+        &RpcRequest::new(
+            RequestId::Number(4),
+            "initialize",
+            Some(json!({
+                "protocol_version": { "major": 1, "minor": 9 },
+                "client_name": "cfuture",
+                "capabilities": ["health", "run", "unknown"]
+            })),
+        ),
+        &id,
+        health,
+    );
+    let init_fut: InitializeResult = serde_json::from_value(rfut.result.unwrap()).unwrap();
+    assert_eq!(init_fut.protocol_version, ProtocolVersion::new(1, 1));
+    assert_eq!(
+        init_fut.capabilities,
+        vec!["health".to_owned(), "run".to_owned()]
+    );
 }

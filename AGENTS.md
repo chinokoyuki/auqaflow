@@ -14,6 +14,7 @@ Read the local Phase 1 roadmap in `docs/roadmap.md` or `docs/roadmap.zh-CN.md` w
 - Keep the CLI and desktop as separate clients. Both use the versioned RPC contract. Only the daemon owns sessions, credentials, model requests, tool policy and database writes.
 - Generate client types from the protocol definitions. Update compatibility tests and generated files together. Keep changes additive within a protocol major version. Do not edit generated files by hand.
 - Keep response IDs tied to outstanding requests. The current sequential RPC client rejects trailing response data and requires reconnection after an invalid or partially written exchange. Extend this deliberately when adding subscriptions. Test fragmented frames, absolute completion deadlines and agreement between runtime parsing and generated response types.
+- Preserve one live supervisor per SQLite store. Commit run transitions and durable events atomically. Keep accepted starts under supervision even if their callers disconnect, and use cursor-based event replay on a dedicated client connection. Reconcile ambiguous persistence failures before declaring a run finished.
 - Extend providers and tools through explicit interfaces and registries. Include capability declarations, cancellation, bounded output and contract tests. Keep vendor-specific state in its adapter.
 - Isolate Windows IPC, key storage and process supervision behind platform interfaces. Use opaque IDs and workspace-relative paths in portable contracts.
 - Prefer bounded queues, cancellation and backpressure. Keep blocking filesystem, process and database work off Tokio executor threads. Measure performance changes in release builds.
@@ -22,6 +23,7 @@ Read the local Phase 1 roadmap in `docs/roadmap.md` or `docs/roadmap.zh-CN.md` w
 
 - Use synthetic fixtures by default. Never commit keys, real conversations, personal file contents or machine-specific paths. Keep credentials out of command lines, URLs, traces, snapshots, exports and errors.
 - Do not use real credentials, make billable requests or send workspace data externally without user authorization. Bind credentials to the approved endpoint. Never silently switch providers.
+- Verify the actual daemon store identity in the negotiated protocol before enabling credential operations. Namespace vault references by store and profile identity. Keep the Windows vault behind a platform adapter and exercise credential changes with synthetic fixtures.
 - Treat model output, project content and tool output as untrusted. Validate complete arguments, workspace paths and effects in the backend. Project text cannot authorize a tool.
 - Show exact changes or command arguments before approval. Recheck file preconditions before applying patches. Keep host process execution opt-in. A Windows Job Object is not a security sandbox.
 - Handle cancellation, duplicate requests, disconnected clients and interrupted operations. Never automatically repeat an ambiguous side effect. Preserve existing files and user edits.

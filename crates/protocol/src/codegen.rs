@@ -4,7 +4,17 @@ use schemars::generate::{SchemaGenerator, SchemaSettings};
 use serde_json::{Map, Value, json};
 
 use crate::envelope::{RpcErrorObject, RpcRequest, RpcResponse};
-use crate::types::{HealthParams, HealthResult, InitializeParams, InitializeResult};
+use crate::runs::{
+    RunCancelParams, RunCancelResult, RunGetParams, RunGetResult, RunStartParams, RunStartResult,
+    RunSubscribeParams, RunSubscribeResult, SessionCreateParams, SessionGetParams,
+    SessionGetResult, SessionListParams, SessionListResult, WorkspaceOpenParams,
+};
+use crate::types::{
+    HealthParams, HealthResult, InitializeParams, InitializeResult, MAX_FRAME_BYTES,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_START_METHOD,
+    RUN_SUBSCRIBE_METHOD, SESSION_CREATE_METHOD, SESSION_GET_METHOD, SESSION_LIST_METHOD,
+    WORKSPACE_OPEN_METHOD,
+};
 
 pub struct GeneratedArtifacts {
     pub schema_json: String,
@@ -21,6 +31,28 @@ pub fn generate_artifacts() -> GeneratedArtifacts {
     let request_schema = schema_value(&mut generator, rpc_request_schema);
     let response_schema = schema_value(&mut generator, rpc_response_schema);
     let error_schema = schema_value(&mut generator, rpc_error_schema);
+    let workspace_open_p =
+        schema_value(&mut generator, |g| g.subschema_for::<WorkspaceOpenParams>());
+    let session_create_p =
+        schema_value(&mut generator, |g| g.subschema_for::<SessionCreateParams>());
+    let session_list_p = schema_value(&mut generator, |g| g.subschema_for::<SessionListParams>());
+    let session_list_r = schema_value(&mut generator, |g| g.subschema_for::<SessionListResult>());
+    let session_get_p = schema_value(&mut generator, |g| g.subschema_for::<SessionGetParams>());
+    let session_get_r = schema_value(&mut generator, |g| g.subschema_for::<SessionGetResult>());
+    let run_start_p = schema_value(&mut generator, |g| g.subschema_for::<RunStartParams>());
+    let run_start_r = schema_value(&mut generator, |g| g.subschema_for::<RunStartResult>());
+    let run_get_p = schema_value(&mut generator, |g| g.subschema_for::<RunGetParams>());
+    let run_get_r = schema_value(&mut generator, |g| g.subschema_for::<RunGetResult>());
+    let run_cancel_p = schema_value(&mut generator, |g| g.subschema_for::<RunCancelParams>());
+    let run_cancel_r = schema_value(&mut generator, |g| g.subschema_for::<RunCancelResult>());
+    let run_subscribe_p = schema_value(&mut generator, |g| g.subschema_for::<RunSubscribeParams>());
+    let run_subscribe_r = schema_value(&mut generator, |g| g.subschema_for::<RunSubscribeResult>());
+    let workspace_info = schema_value(&mut generator, |g| {
+        g.subschema_for::<crate::runs::WorkspaceInfo>()
+    });
+    let session_info = schema_value(&mut generator, |g| {
+        g.subschema_for::<crate::runs::SessionInfo>()
+    });
 
     let definitions = serde_json::to_value(generator.take_definitions(false))
         .unwrap_or_else(|error| panic!("failed to serialize schema definitions: {error}"));
@@ -41,13 +73,48 @@ pub fn generate_artifacts() -> GeneratedArtifacts {
                 .to_owned(),
         ),
     );
-    root.insert(
-        "methods".to_owned(),
-        json!({
-            "initialize": { "params": initialize_params, "result": initialize_result },
-            "health": { "params": health_params, "result": health_result },
-        }),
+    let mut methods = Map::new();
+    methods.insert(
+        "initialize".to_owned(),
+        json!({ "params": initialize_params, "result": initialize_result }),
     );
+    methods.insert(
+        "health".to_owned(),
+        json!({ "params": health_params, "result": health_result }),
+    );
+    methods.insert(
+        WORKSPACE_OPEN_METHOD.to_owned(),
+        json!({ "params": workspace_open_p, "result": workspace_info }),
+    );
+    methods.insert(
+        SESSION_CREATE_METHOD.to_owned(),
+        json!({ "params": session_create_p, "result": session_info }),
+    );
+    methods.insert(
+        SESSION_LIST_METHOD.to_owned(),
+        json!({ "params": session_list_p, "result": session_list_r }),
+    );
+    methods.insert(
+        SESSION_GET_METHOD.to_owned(),
+        json!({ "params": session_get_p, "result": session_get_r }),
+    );
+    methods.insert(
+        RUN_START_METHOD.to_owned(),
+        json!({ "params": run_start_p, "result": run_start_r }),
+    );
+    methods.insert(
+        RUN_GET_METHOD.to_owned(),
+        json!({ "params": run_get_p, "result": run_get_r }),
+    );
+    methods.insert(
+        RUN_CANCEL_METHOD.to_owned(),
+        json!({ "params": run_cancel_p, "result": run_cancel_r }),
+    );
+    methods.insert(
+        RUN_SUBSCRIBE_METHOD.to_owned(),
+        json!({ "params": run_subscribe_p, "result": run_subscribe_r }),
+    );
+    root.insert("methods".to_owned(), Value::Object(methods));
     root.insert(
         "envelopes".to_owned(),
         json!({
@@ -77,7 +144,7 @@ pub fn generate_artifacts() -> GeneratedArtifacts {
 
 fn schema_value(
     generator: &mut SchemaGenerator,
-    build: fn(&mut SchemaGenerator) -> schemars::Schema,
+    build: impl FnOnce(&mut SchemaGenerator) -> schemars::Schema,
 ) -> Value {
     build(generator).to_value()
 }
@@ -109,12 +176,12 @@ fn render_typescript(
     envelopes: &Value,
     defs: Option<&Map<String, Value>>,
 ) -> String {
-    let mut out = String::from(
+    let mut out = format!(
         "// Generated by auqaflow-protocol (`cargo run -p auqaflow-protocol --bin export-protocol-types`).\n\
          // Do not edit by hand.\n\n\
-         export const AUQAFLOW_PROTOCOL_MAJOR = 1;\n\
-         export const AUQAFLOW_PROTOCOL_MINOR = 0;\n\
-         export const AUQAFLOW_MAX_FRAME_BYTES = 1048576;\n\n",
+         export const AUQAFLOW_PROTOCOL_MAJOR = {PROTOCOL_MAJOR};\n\
+         export const AUQAFLOW_PROTOCOL_MINOR = {PROTOCOL_MINOR};\n\
+         export const AUQAFLOW_MAX_FRAME_BYTES = {MAX_FRAME_BYTES};\n\n"
     );
 
     if let Some(defs) = defs {
@@ -141,8 +208,13 @@ fn render_typescript(
             let entry = &method_map[name];
             let params = ts_type(entry.get("params").unwrap_or(&Value::Null));
             let result = ts_type(entry.get("result").unwrap_or(&Value::Null));
+            let safe_key = if is_identifier(name) {
+                name.clone()
+            } else {
+                format!("{name:?}")
+            };
             out.push_str(&format!(
-                "  {name}: {{ params: {params}; result: {result} }};\n"
+                "  {safe_key}: {{ params: {params}; result: {result} }};\n"
             ));
         }
     }

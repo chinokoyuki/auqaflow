@@ -5,9 +5,9 @@ use crate::envelope::{
     VERSION_MISMATCH,
 };
 use crate::types::{
-    HEALTH_METHOD, HealthParams, HealthResult, HealthStatus, INITIALIZE_METHOD, InitializeParams,
-    InitializeResult, PROTOCOL_MINOR, PROTOCOL_VERSION_1_0, ProtocolLimits, ProtocolVersion,
-    SERVER_CAPABILITIES,
+    CAP_HEALTH, HEALTH_METHOD, HealthParams, HealthResult, HealthStatus, INITIALIZE_METHOD,
+    InitializeParams, InitializeResult, PROTOCOL_MINOR, PROTOCOL_VERSION_1_0, ProtocolLimits,
+    ProtocolVersion, SERVER_CAPABILITIES,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +39,12 @@ impl ProtocolSession {
 
     pub fn negotiated_version(&self) -> Option<ProtocolVersion> {
         self.negotiated
+    }
+
+    pub fn supports_v11_methods(&self) -> bool {
+        self.negotiated.is_some_and(|version| {
+            version.major == PROTOCOL_VERSION_1_0.major && version.minor >= 1
+        })
     }
 
     pub fn handle_request(
@@ -95,17 +101,23 @@ impl ProtocolSession {
                 );
             }
 
-            let negotiated = ProtocolVersion::new(PROTOCOL_VERSION_1_0.major, PROTOCOL_MINOR);
+            let negotiated = ProtocolVersion::new(
+                PROTOCOL_VERSION_1_0.major,
+                params.protocol_version.minor.min(PROTOCOL_MINOR),
+            );
+            const CAPS_V1_0: &[&str] = &[CAP_HEALTH];
+            let supported_caps: &[&str] = if negotiated.minor >= 1 {
+                SERVER_CAPABILITIES
+            } else {
+                CAPS_V1_0
+            };
             let capabilities = match &params.capabilities {
-                Some(requested) => SERVER_CAPABILITIES
+                Some(requested) => supported_caps
                     .iter()
                     .filter(|cap| requested.iter().any(|item| item == **cap))
                     .map(|cap| (*cap).to_owned())
                     .collect(),
-                None => SERVER_CAPABILITIES
-                    .iter()
-                    .map(|cap| (*cap).to_owned())
-                    .collect(),
+                None => supported_caps.iter().map(|cap| (*cap).to_owned()).collect(),
             };
 
             self.negotiated = Some(negotiated);

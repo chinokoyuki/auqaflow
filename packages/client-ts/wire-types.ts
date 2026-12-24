@@ -2,8 +2,19 @@
 // Do not edit by hand.
 
 export const AUQAFLOW_PROTOCOL_MAJOR = 1;
-export const AUQAFLOW_PROTOCOL_MINOR = 0;
+export const AUQAFLOW_PROTOCOL_MINOR = 1;
 export const AUQAFLOW_MAX_FRAME_BYTES = 1048576;
+
+export interface EventInfo {
+  created_at_ms: number;
+  detail?: string | null;
+  event_type: string;
+  message_content?: string | null;
+  message_role?: string | null;
+  run_id: string;
+  seq: number;
+  state: RunStateWire;
+}
 
 export interface HealthParams { [key: string]: unknown }
 
@@ -31,6 +42,15 @@ export interface InitializeResult {
   limits: ProtocolLimits;
   process_id: number;
   protocol_version: ProtocolVersion;
+}
+
+export interface MessageInfo {
+  content: string;
+  created_at_ms: number;
+  message_id: number;
+  role: string;
+  run_id?: string | null;
+  session_id: string;
 }
 
 export interface ProtocolLimits {
@@ -70,9 +90,129 @@ export type RpcResponse = {
   result?: never;
 };
 
+export interface RunCancelParams {
+  run_id: string;
+}
+
+export interface RunCancelResult {
+  run: RunInfo;
+}
+
+export interface RunGetParams {
+  messages_offset?: number | null;
+  run_id: string;
+}
+
+export interface RunGetResult {
+  has_more_messages: boolean;
+  messages: Array<MessageInfo>;
+  messages_next_offset?: number | null;
+  run: RunInfo;
+}
+
+export interface RunInfo {
+  created_at_ms: number;
+  finished_at_ms?: number | null;
+  last_event_seq: number;
+  prompt: string;
+  request_key: string;
+  result_text?: string | null;
+  run_id: string;
+  session_id: string;
+  started_at_ms?: number | null;
+  state: RunStateWire;
+  stop_reason?: string | null;
+}
+
+export interface RunStartParams {
+  prompt: string;
+  request_key: string;
+  session_id: string;
+  step_delay_ms?: number | null;
+  steps?: number | null;
+}
+
+export interface RunStartResult {
+  created: boolean;
+  run: RunInfo;
+}
+
+export type RunStateWire = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+
+export interface RunSubscribeParams {
+  after_seq: number;
+  limit?: number | null;
+  max_wait_ms?: number | null;
+  run_id: string;
+}
+
+export interface RunSubscribeResult {
+  events: Array<EventInfo>;
+  has_more: boolean;
+  next_cursor: number;
+  run_id: string;
+  tail_seq: number;
+}
+
+export interface SessionCreateParams {
+  title?: string | null;
+  workspace_id: string;
+}
+
+export interface SessionGetParams {
+  messages_offset?: number | null;
+  runs_offset?: number | null;
+  session_id: string;
+}
+
+export interface SessionGetResult {
+  has_more_messages: boolean;
+  has_more_runs: boolean;
+  messages: Array<MessageInfo>;
+  messages_next_offset?: number | null;
+  runs: Array<RunInfo>;
+  runs_next_offset?: number | null;
+  session: SessionInfo;
+}
+
+export interface SessionInfo {
+  created_at_ms: number;
+  session_id: string;
+  title: string;
+  updated_at_ms: number;
+  workspace_id: string;
+}
+
+export interface SessionListParams {
+  limit?: number | null;
+  workspace_id?: string | null;
+}
+
+export interface SessionListResult {
+  sessions: Array<SessionInfo>;
+}
+
+export interface WorkspaceInfo {
+  created_at_ms: number;
+  display_name: string;
+  workspace_id: string;
+}
+
+export interface WorkspaceOpenParams {
+  path: string;
+}
+
 export interface AuqaflowMethods {
   health: { params: HealthParams; result: HealthResult };
   initialize: { params: InitializeParams; result: InitializeResult };
+  "run.cancel": { params: RunCancelParams; result: RunCancelResult };
+  "run.get": { params: RunGetParams; result: RunGetResult };
+  "run.start": { params: RunStartParams; result: RunStartResult };
+  "run.subscribe": { params: RunSubscribeParams; result: RunSubscribeResult };
+  "session.create": { params: SessionCreateParams; result: SessionInfo };
+  "session.get": { params: SessionGetParams; result: SessionGetResult };
+  "session.list": { params: SessionListParams; result: SessionListResult };
+  "workspace.open": { params: WorkspaceOpenParams; result: WorkspaceInfo };
 }
 
 export interface AuqaflowEnvelopes {
