@@ -1,6 +1,48 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub fn build_scoped_env_block(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    excluded_names: &[String],
+) -> Vec<u16> {
+    let mut kept: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+    for (name, value) in vars {
+        let name_text = name.to_string_lossy();
+        if excluded_names
+            .iter()
+            .any(|excluded| excluded.eq_ignore_ascii_case(&name_text))
+        {
+            continue;
+        }
+        kept.push((name, value));
+    }
+    kept.sort_by_key(|(name, _)| name.to_string_lossy().to_ascii_uppercase());
+
+    let mut block = Vec::new();
+    for (name, value) in kept {
+        push_wide_lossless(&mut block, &name);
+        block.push(b'=' as u16);
+        push_wide_lossless(&mut block, &value);
+        block.push(0);
+    }
+    block.push(0);
+    if block.len() == 1 {
+        block.push(0);
+    }
+    block
+}
+
+#[cfg(windows)]
+fn push_wide_lossless(out: &mut Vec<u16>, text: &std::ffi::OsStr) {
+    use std::os::windows::ffi::OsStrExt;
+    out.extend(text.encode_wide());
+}
+
+#[cfg(not(windows))]
+fn push_wide_lossless(out: &mut Vec<u16>, text: &std::ffi::OsStr) {
+    out.extend(text.to_string_lossy().encode_utf16());
+}
+
 pub fn default_data_dir() -> io::Result<PathBuf> {
     #[cfg(windows)]
     {
@@ -58,8 +100,35 @@ fn store_identity_key(path: &Path) -> Vec<u8> {
     key
 }
 
+pub fn store_identity(path: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    if let Some((volume, file_id)) = windows_store_identity_parts(path) {
+        let mut hex = String::with_capacity(32);
+        for byte in file_id {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        return Ok(format!("winfs-{volume:016x}-{hex}"));
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "underlying directory file identity is unavailable",
+    ))
+}
+
 #[cfg(windows)]
 fn windows_store_identity(path: &Path) -> Option<Vec<u8>> {
+    let (volume, file_id) = windows_store_identity_parts(path)?;
+    let mut key = Vec::with_capacity(40);
+    key.extend_from_slice(b"file-id-128-v2\0");
+    key.extend_from_slice(&volume.to_le_bytes());
+    key.extend_from_slice(&file_id);
+    Some(key)
+}
+
+#[cfg(windows)]
+fn windows_store_identity_parts(path: &Path) -> Option<(u64, [u8; 16])> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -96,34 +165,17 @@ fn windows_store_identity(path: &Path) -> Option<Vec<u8>> {
     };
     if ok != 0 {
         unsafe { CloseHandle(handle) };
-        let mut key = Vec::with_capacity(40);
-        key.extend_from_slice(b"file-id-128-v2\0");
-        key.extend_from_slice(&info.VolumeSerialNumber.to_le_bytes());
-        key.extend_from_slice(&info.FileId.Identifier);
-        return Some(key);
+        return Some((info.VolumeSerialNumber, info.FileId.Identifier));
     }
 
-    let mut legacy = BY_HANDLE_FILE_INFORMATION {
-        dwFileAttributes: 0,
-        ftCreationTime: Default::default(),
-        ftLastAccessTime: Default::default(),
-        ftLastWriteTime: Default::default(),
-        dwVolumeSerialNumber: 0,
-        nFileSizeHigh: 0,
-        nFileSizeLow: 0,
-        nNumberOfLinks: 0,
-        nFileIndexHigh: 0,
-        nFileIndexLow: 0,
-    };
+    let mut legacy: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let legacy_ok = unsafe { GetFileInformationByHandle(handle, &mut legacy) };
     unsafe { CloseHandle(handle) };
     if legacy_ok != 0 {
-        let mut key = Vec::with_capacity(28);
-        key.extend_from_slice(b"file-id-64-v2\0\0");
-        key.extend_from_slice(&u64::from(legacy.dwVolumeSerialNumber).to_le_bytes());
-        key.extend_from_slice(&legacy.nFileIndexHigh.to_le_bytes());
-        key.extend_from_slice(&legacy.nFileIndexLow.to_le_bytes());
-        return Some(key);
+        let mut file_id = [0u8; 16];
+        file_id[..4].copy_from_slice(&legacy.nFileIndexHigh.to_le_bytes());
+        file_id[4..8].copy_from_slice(&legacy.nFileIndexLow.to_le_bytes());
+        return Some((u64::from(legacy.dwVolumeSerialNumber), file_id));
     }
 
     None
@@ -139,13 +191,22 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(windows)]
+mod console;
+#[cfg(windows)]
+mod credentials;
+#[cfg(windows)]
 mod win;
 
+#[cfg(windows)]
+pub use console::{is_stdin_console, read_masked_line};
+#[cfg(windows)]
+pub use credentials::WindowsCredentialVault;
 #[cfg(windows)]
 pub use win::{
     LogonSessionInfo, PIPE_SERVER_MODE, PeerError, PipeSecurity, ProcessIdentity,
     create_pipe_server, current_logon_session, inspect_pipe_dacl_sddl, open_pipe_client,
-    process_identity, spawn_detached_process, terminate_process_by_id, verify_pipe_client_peer,
+    process_identity, spawn_detached_process, spawn_detached_process_scoped_env,
+    spawn_detached_process_with_block, terminate_process_by_id, verify_pipe_client_peer,
     verify_pipe_server_peer,
 };
 

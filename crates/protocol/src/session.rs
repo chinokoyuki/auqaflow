@@ -5,9 +5,9 @@ use crate::envelope::{
     VERSION_MISMATCH,
 };
 use crate::types::{
-    CAP_HEALTH, HEALTH_METHOD, HealthParams, HealthResult, HealthStatus, INITIALIZE_METHOD,
-    InitializeParams, InitializeResult, PROTOCOL_MINOR, PROTOCOL_VERSION_1_0, ProtocolLimits,
-    ProtocolVersion, SERVER_CAPABILITIES,
+    CAP_EVENTS, CAP_HEALTH, CAP_RUN, CAP_SESSION, CAP_WORKSPACE, HEALTH_METHOD, HealthParams,
+    HealthResult, HealthStatus, INITIALIZE_METHOD, InitializeParams, InitializeResult,
+    PROTOCOL_MINOR, PROTOCOL_VERSION_1_0, ProtocolLimits, ProtocolVersion, SERVER_CAPABILITIES,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +16,7 @@ pub struct ServerIdentity {
     pub instance_id: String,
     pub process_id: u32,
     pub limits: ProtocolLimits,
+    pub store_identity: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -26,11 +27,15 @@ pub struct HealthSnapshot {
 
 pub struct ProtocolSession {
     negotiated: Option<ProtocolVersion>,
+    negotiated_caps: Vec<String>,
 }
 
 impl ProtocolSession {
     pub fn new() -> Self {
-        Self { negotiated: None }
+        Self {
+            negotiated: None,
+            negotiated_caps: Vec::new(),
+        }
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -45,6 +50,16 @@ impl ProtocolSession {
         self.negotiated.is_some_and(|version| {
             version.major == PROTOCOL_VERSION_1_0.major && version.minor >= 1
         })
+    }
+
+    pub fn supports_v12_methods(&self) -> bool {
+        self.negotiated.is_some_and(|version| {
+            version.major == PROTOCOL_VERSION_1_0.major && version.minor >= 2
+        })
+    }
+
+    pub fn supports_capability(&self, cap: &str) -> bool {
+        self.negotiated_caps.iter().any(|item| item == cap)
     }
 
     pub fn handle_request(
@@ -106,12 +121,16 @@ impl ProtocolSession {
                 params.protocol_version.minor.min(PROTOCOL_MINOR),
             );
             const CAPS_V1_0: &[&str] = &[CAP_HEALTH];
-            let supported_caps: &[&str] = if negotiated.minor >= 1 {
+            const CAPS_V1_1: &[&str] =
+                &[CAP_HEALTH, CAP_WORKSPACE, CAP_SESSION, CAP_RUN, CAP_EVENTS];
+            let supported_caps: &[&str] = if negotiated.minor >= 2 {
                 SERVER_CAPABILITIES
+            } else if negotiated.minor == 1 {
+                CAPS_V1_1
             } else {
                 CAPS_V1_0
             };
-            let capabilities = match &params.capabilities {
+            let capabilities: Vec<String> = match &params.capabilities {
                 Some(requested) => supported_caps
                     .iter()
                     .filter(|cap| requested.iter().any(|item| item == **cap))
@@ -121,6 +140,7 @@ impl ProtocolSession {
             };
 
             self.negotiated = Some(negotiated);
+            self.negotiated_caps = capabilities.clone();
             let result = InitializeResult {
                 protocol_version: negotiated,
                 daemon_version: identity.daemon_version.clone(),
@@ -128,6 +148,7 @@ impl ProtocolSession {
                 process_id: identity.process_id,
                 capabilities,
                 limits: identity.limits.clone(),
+                store_identity: identity.store_identity.clone(),
             };
             return match serde_json::to_value(result) {
                 Ok(value) => crate::RpcResponse::success(id, value),

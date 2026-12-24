@@ -3,14 +3,18 @@ use std::future::Future;
 use std::path::PathBuf;
 
 use crate::{
-    CreateRunParams, EventPage, Run, RunId, Session, SessionId, StartRunRecord, StoredMessage,
-    Workspace, WorkspaceId,
+    CreateRunParams, EventPage, NewProfile, ProfileDuplicateMode, ProfileImportStorageResult,
+    ProfileUpdateStorageResult, ProfileUpdateValues, ProviderProfile, Run, RunId, Session,
+    SessionId, StartRunRecord, StoredMessage, VaultJournalEntry, Workspace, WorkspaceId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageError {
     NotFound(&'static str),
     IdempotencyConflict,
+    ProfileConflict,
+    ProfileEndpointChanged,
+    ProfileRevisionChanged,
     InvalidCursor { cursor: u64, tail: u64 },
     StoreLocked,
     Busy,
@@ -24,6 +28,13 @@ impl fmt::Display for StorageError {
             Self::NotFound(entity) => write!(f, "{entity} was not found"),
             Self::IdempotencyConflict => {
                 f.write_str("request_key is already used for this session with a different request")
+            }
+            Self::ProfileConflict => f.write_str("profile id already exists"),
+            Self::ProfileEndpointChanged => {
+                f.write_str("profile endpoint changed before credential binding committed")
+            }
+            Self::ProfileRevisionChanged => {
+                f.write_str("profile revision changed before operation committed")
             }
             Self::InvalidCursor { cursor, tail } => write!(
                 f,
@@ -128,4 +139,73 @@ pub trait RunStore: Send + Sync {
         limit: u32,
         max_bytes: usize,
     ) -> impl Future<Output = Result<EventPage, StorageError>> + Send;
+
+    fn import_profile(
+        &self,
+        profile: NewProfile,
+        duplicate: ProfileDuplicateMode,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<ProfileImportStorageResult, StorageError>> + Send;
+
+    fn list_profiles(
+        &self,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ProviderProfile>, StorageError>> + Send;
+
+    fn get_profile(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<ProviderProfile>, StorageError>> + Send;
+
+    fn update_profile(
+        &self,
+        id: &str,
+        values: ProfileUpdateValues,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<ProfileUpdateStorageResult, StorageError>> + Send;
+
+    fn delete_profile(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<ProviderProfile>, StorageError>> + Send;
+
+    fn bind_profile_credential(
+        &self,
+        id: &str,
+        expected_base_url: &str,
+        expected_revision: &str,
+        credential_ref: &str,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<ProviderProfile, StorageError>> + Send;
+
+    fn clear_profile_credential(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<ProviderProfile, StorageError>> + Send;
+
+    fn record_vault_ref_pending_write(
+        &self,
+        profile_id: &str,
+        ref_suffix: &str,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
+    fn mark_vault_ref_cleanup_pending(
+        &self,
+        ref_suffix: &str,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
+    fn reconcile_vault_journal(
+        &self,
+        now_ms: i64,
+        exclude_suffixes: &[String],
+    ) -> impl Future<Output = Result<Vec<VaultJournalEntry>, StorageError>> + Send;
+
+    fn delete_vault_journal_entries(
+        &self,
+        ref_suffixes: Vec<String>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
 }

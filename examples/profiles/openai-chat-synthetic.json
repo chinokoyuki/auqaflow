@@ -1,0 +1,13 @@
+{
+  "format": "auqaflow.profile/1",
+  "id": "synthetic-openai-chat",
+  "protocol": "openai-chat",
+  "base_url": "https://api.deepseek.com",
+  "model": "synthetic-chat-model",
+  "timeout_ms": 60000,
+  "capabilities": {
+    "streaming": true,
+    "tool_use": false,
+    "model_discovery": false
+  }
+}

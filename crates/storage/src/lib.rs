@@ -1,5 +1,8 @@
 mod migrations;
+mod profile_sql;
 mod sql;
+
+pub use migrations::{MIGRATION_V1_SQL, MIGRATION_V2_SQL};
 
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
@@ -10,8 +13,10 @@ use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use auqaflow_core::{
-    CreateRunParams, EventPage, Run, RunId, RunState, RunStore, Session, SessionId, StartRunRecord,
-    StorageError, StoredMessage, Workspace, WorkspaceId,
+    CreateRunParams, EventPage, NewProfile, ProfileDuplicateMode, ProfileImportStorageResult,
+    ProfileUpdateStorageResult, ProfileUpdateValues, ProviderProfile, Run, RunId, RunState,
+    RunStore, Session, SessionId, StartRunRecord, StorageError, StoredMessage, VaultJournalEntry,
+    Workspace, WorkspaceId,
 };
 
 const QUEUE_CAPACITY: usize = 64;
@@ -432,6 +437,131 @@ impl RunStore for SqliteStore {
         max_bytes: usize,
     ) -> impl std::future::Future<Output = Result<EventPage, StorageError>> + Send {
         self.query_job(move |conn| sql::events_page_sql(conn, &run_id, after_seq, limit, max_bytes))
+    }
+
+    fn import_profile(
+        &self,
+        profile: NewProfile,
+        duplicate: ProfileDuplicateMode,
+        now_ms: i64,
+    ) -> impl std::future::Future<Output = Result<ProfileImportStorageResult, StorageError>> + Send
+    {
+        self.write_job(move |conn| {
+            profile_sql::import_profile_sql(conn, &profile, duplicate, now_ms)
+        })
+    }
+
+    fn list_profiles(
+        &self,
+        limit: u32,
+    ) -> impl std::future::Future<Output = Result<Vec<ProviderProfile>, StorageError>> + Send {
+        self.query_job(move |conn| profile_sql::list_profiles_sql(conn, limit))
+    }
+
+    fn get_profile(
+        &self,
+        id: &str,
+    ) -> impl std::future::Future<Output = Result<Option<ProviderProfile>, StorageError>> + Send
+    {
+        let id = id.to_owned();
+        self.query_job(move |conn| profile_sql::get_profile_sql(conn, &id))
+    }
+
+    fn update_profile(
+        &self,
+        id: &str,
+        values: ProfileUpdateValues,
+        now_ms: i64,
+    ) -> impl std::future::Future<Output = Result<ProfileUpdateStorageResult, StorageError>> + Send
+    {
+        let id = id.to_owned();
+        self.write_job(move |conn| profile_sql::update_profile_sql(conn, &id, &values, now_ms))
+    }
+
+    fn delete_profile(
+        &self,
+        id: &str,
+    ) -> impl std::future::Future<Output = Result<Option<ProviderProfile>, StorageError>> + Send
+    {
+        let id = id.to_owned();
+        self.write_job(move |conn| profile_sql::delete_profile_sql(conn, &id))
+    }
+
+    fn bind_profile_credential(
+        &self,
+        id: &str,
+        expected_base_url: &str,
+        expected_revision: &str,
+        credential_ref: &str,
+        now_ms: i64,
+    ) -> impl std::future::Future<Output = Result<ProviderProfile, StorageError>> + Send {
+        let id = id.to_owned();
+        let expected_base_url = expected_base_url.to_owned();
+        let expected_revision = expected_revision.to_owned();
+        let credential_ref = credential_ref.to_owned();
+        self.write_job(move |conn| {
+            profile_sql::bind_profile_credential_sql(
+                conn,
+                &id,
+                &expected_base_url,
+                &expected_revision,
+                &credential_ref,
+                now_ms,
+            )
+        })
+    }
+
+    fn clear_profile_credential(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> impl std::future::Future<Output = Result<ProviderProfile, StorageError>> + Send {
+        let id = id.to_owned();
+        self.write_job(move |conn| profile_sql::clear_profile_credential_sql(conn, &id, now_ms))
+    }
+
+    fn record_vault_ref_pending_write(
+        &self,
+        profile_id: &str,
+        ref_suffix: &str,
+        now_ms: i64,
+    ) -> impl std::future::Future<Output = Result<(), StorageError>> + Send {
+        let profile_id = profile_id.to_owned();
+        let ref_suffix = ref_suffix.to_owned();
+        self.write_job(move |conn| {
+            profile_sql::record_vault_ref_pending_write_sql(conn, &profile_id, &ref_suffix, now_ms)
+        })
+    }
+
+    fn mark_vault_ref_cleanup_pending(
+        &self,
+        ref_suffix: &str,
+        now_ms: i64,
+    ) -> impl std::future::Future<Output = Result<(), StorageError>> + Send {
+        let ref_suffix = ref_suffix.to_owned();
+        self.write_job(move |conn| {
+            profile_sql::mark_vault_ref_cleanup_pending_sql(conn, &ref_suffix, now_ms)
+        })
+    }
+
+    fn reconcile_vault_journal(
+        &self,
+        now_ms: i64,
+        exclude_suffixes: &[String],
+    ) -> impl std::future::Future<Output = Result<Vec<VaultJournalEntry>, StorageError>> + Send
+    {
+        let exclude = exclude_suffixes.to_vec();
+        self.write_job(move |conn| profile_sql::reconcile_vault_journal_sql(conn, now_ms, &exclude))
+    }
+
+    fn delete_vault_journal_entries(
+        &self,
+        ref_suffixes: Vec<String>,
+        now_ms: i64,
+    ) -> impl std::future::Future<Output = Result<(), StorageError>> + Send {
+        self.write_job(move |conn| {
+            profile_sql::delete_vault_journal_entries_sql(conn, &ref_suffixes, now_ms)
+        })
     }
 }
 

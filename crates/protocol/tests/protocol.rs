@@ -16,6 +16,7 @@ fn identity() -> ServerIdentity {
             max_frame_bytes: MAX_FRAME_BYTES,
             incomplete_frame_timeout_ms: 5000,
         },
+        store_identity: Some("winfs-test-store-identity".to_owned()),
     }
 }
 
@@ -466,9 +467,109 @@ fn protocol_1_0_does_not_advertise_1_1_only_features() {
         health,
     );
     let init_fut: InitializeResult = serde_json::from_value(rfut.result.unwrap()).unwrap();
-    assert_eq!(init_fut.protocol_version, ProtocolVersion::new(1, 1));
+    assert_eq!(
+        init_fut.protocol_version,
+        ProtocolVersion::new(1, auqaflow_protocol::PROTOCOL_MINOR)
+    );
     assert_eq!(
         init_fut.capabilities,
         vec!["health".to_owned(), "run".to_owned()]
+    );
+}
+
+#[test]
+fn protocol_1_2_negotiates_profile_credential_and_store_identity() {
+    use auqaflow_protocol::{
+        CAP_CREDENTIAL, CAP_PROFILE, CredentialSetParams, PROTOCOL_VERSION_1_1,
+        PROTOCOL_VERSION_1_2, ProfileImportParams, generate_artifacts,
+    };
+
+    let id = identity();
+    let health = auqaflow_protocol::HealthSnapshot::default();
+
+    let mut s10 = auqaflow_protocol::ProtocolSession::new();
+    let r10 = s10.handle_request(&init_request(1, PROTOCOL_VERSION_1_0), &id, health);
+    let i10: InitializeResult = serde_json::from_value(r10.result.unwrap()).unwrap();
+    assert_eq!(i10.capabilities, vec!["health"]);
+    assert!(!s10.supports_v12_methods());
+
+    let mut s11 = auqaflow_protocol::ProtocolSession::new();
+    let r11 = s11.handle_request(&init_request(2, PROTOCOL_VERSION_1_1), &id, health);
+    let i11: InitializeResult = serde_json::from_value(r11.result.unwrap()).unwrap();
+    assert_eq!(i11.protocol_version, ProtocolVersion::new(1, 1));
+    assert!(
+        !i11.capabilities
+            .iter()
+            .any(|c| c == CAP_PROFILE || c == CAP_CREDENTIAL)
+    );
+    assert!(s11.supports_v11_methods() && !s11.supports_v12_methods());
+
+    let mut s12 = auqaflow_protocol::ProtocolSession::new();
+    let req12 = RpcRequest::new(
+        RequestId::Number(3),
+        "initialize",
+        Some(json!({
+            "protocol_version": PROTOCOL_VERSION_1_2,
+            "client_name": "c12",
+            "capabilities": ["health", "profile", "credential"]
+        })),
+    );
+    let r12 = s12.handle_request(&req12, &id, health);
+    let i12: InitializeResult = serde_json::from_value(r12.result.unwrap()).unwrap();
+    assert_eq!(i12.protocol_version, ProtocolVersion::new(1, 2));
+    assert!(i12.capabilities.contains(&"health".to_owned()));
+    assert!(i12.capabilities.contains(&"profile".to_owned()));
+    assert!(i12.capabilities.contains(&"credential".to_owned()));
+    assert!(!i12.capabilities.iter().any(|c| c == "run"));
+    assert_eq!(
+        i12.store_identity.as_deref(),
+        Some("winfs-test-store-identity")
+    );
+    assert!(s12.supports_v12_methods());
+    assert!(s12.supports_capability(CAP_PROFILE) && s12.supports_capability(CAP_CREDENTIAL));
+    assert!(!s12.supports_capability("run"));
+
+    let secret_canary = "sk-secret-credential-debug-canary-xyz";
+    let set_params = CredentialSetParams {
+        profile_id: "p1".to_owned(),
+        secret: secret_canary.to_owned(),
+        expected_store_identity: "winfs-test-store-identity".to_owned(),
+        expected_base_url: "https://api.example.com".to_owned(),
+        expected_revision: "rev-1".to_owned(),
+    };
+    assert!(!format!("{set_params:?}").contains(secret_canary));
+
+    let import_params = ProfileImportParams {
+        json: format!("{{\"api_key\":\"{secret_canary}\"}}"),
+        on_duplicate: None,
+        expected_store_identity: "winfs-test-store-identity".to_owned(),
+    };
+    assert!(!format!("{import_params:?}").contains(secret_canary));
+
+    let artifacts = generate_artifacts();
+    let schema: serde_json::Value = serde_json::from_str(&artifacts.schema_json).unwrap();
+    for method in [
+        "profile.import",
+        "profile.list",
+        "profile.update",
+        "profile.delete",
+        "credential.set",
+        "credential.clear",
+    ] {
+        assert!(
+            schema["methods"].get(method).is_some(),
+            "missing schema method {method}"
+        );
+        assert!(artifacts.typescript.contains(&format!("\"{method}\"")));
+    }
+    assert!(
+        artifacts
+            .typescript
+            .contains("export interface ProfileInfo")
+    );
+    assert!(
+        artifacts
+            .typescript
+            .contains("export interface CredentialSetParams")
     );
 }

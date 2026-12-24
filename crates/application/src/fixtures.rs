@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -96,7 +97,7 @@ impl Drop for TempWorkspace {
 
 #[derive(Default)]
 pub struct SyntheticCredentialStore {
-    entries: HashMap<String, String>,
+    entries: Mutex<HashMap<String, String>>,
 }
 
 impl SyntheticCredentialStore {
@@ -104,22 +105,46 @@ impl SyntheticCredentialStore {
         Self::default()
     }
 
-    pub fn with_credential(mut self, reference: &CredentialRef, secret: &str) -> Self {
+    pub fn with_credential(self, reference: &CredentialRef, secret: &str) -> Self {
         self.insert(reference, secret);
         self
     }
 
-    pub fn insert(&mut self, reference: &CredentialRef, secret: &str) {
+    pub fn insert(&self, reference: &CredentialRef, secret: &str) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.insert(reference.as_str().to_owned(), secret.to_owned());
+        }
+    }
+
+    fn lock_entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
         self.entries
-            .insert(reference.as_str().to_owned(), secret.to_owned());
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
 impl CredentialStore for SyntheticCredentialStore {
+    fn set(
+        &self,
+        reference: &CredentialRef,
+        credential: &Credential,
+    ) -> Result<(), CredentialError> {
+        self.lock_entries().insert(
+            reference.as_str().to_owned(),
+            credential.expose_secret().to_owned(),
+        );
+        Ok(())
+    }
+
     fn resolve(&self, reference: &CredentialRef) -> Result<Option<Credential>, CredentialError> {
         Ok(self
-            .entries
+            .lock_entries()
             .get(reference.as_str())
             .map(|secret| Credential::new(secret.as_str())))
+    }
+
+    fn clear(&self, reference: &CredentialRef) -> Result<(), CredentialError> {
+        self.lock_entries().remove(reference.as_str());
+        Ok(())
     }
 }

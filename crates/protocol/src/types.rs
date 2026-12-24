@@ -2,9 +2,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 1;
+pub const PROTOCOL_MINOR: u32 = 2;
 pub const PROTOCOL_VERSION_1_0: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
 pub const PROTOCOL_VERSION_1_1: ProtocolVersion = ProtocolVersion { major: 1, minor: 1 };
+pub const PROTOCOL_VERSION_1_2: ProtocolVersion = ProtocolVersion { major: 1, minor: 2 };
 
 pub const MAX_FRAME_BYTES: u32 = 1024 * 1024;
 pub const DEFAULT_MAX_FRAME_BYTES: u32 = MAX_FRAME_BYTES;
@@ -19,14 +20,29 @@ pub const RUN_START_METHOD: &str = "run.start";
 pub const RUN_GET_METHOD: &str = "run.get";
 pub const RUN_CANCEL_METHOD: &str = "run.cancel";
 pub const RUN_SUBSCRIBE_METHOD: &str = "run.subscribe";
+pub const PROFILE_IMPORT_METHOD: &str = "profile.import";
+pub const PROFILE_LIST_METHOD: &str = "profile.list";
+pub const PROFILE_UPDATE_METHOD: &str = "profile.update";
+pub const PROFILE_DELETE_METHOD: &str = "profile.delete";
+pub const CREDENTIAL_SET_METHOD: &str = "credential.set";
+pub const CREDENTIAL_CLEAR_METHOD: &str = "credential.clear";
 
 pub const CAP_HEALTH: &str = "health";
 pub const CAP_WORKSPACE: &str = "workspace";
 pub const CAP_SESSION: &str = "session";
 pub const CAP_RUN: &str = "run";
 pub const CAP_EVENTS: &str = "events";
-pub const SERVER_CAPABILITIES: &[&str] =
-    &[CAP_HEALTH, CAP_WORKSPACE, CAP_SESSION, CAP_RUN, CAP_EVENTS];
+pub const CAP_PROFILE: &str = "profile";
+pub const CAP_CREDENTIAL: &str = "credential";
+pub const SERVER_CAPABILITIES: &[&str] = &[
+    CAP_HEALTH,
+    CAP_WORKSPACE,
+    CAP_SESSION,
+    CAP_RUN,
+    CAP_EVENTS,
+    CAP_PROFILE,
+    CAP_CREDENTIAL,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProtocolVersion {
@@ -62,6 +78,8 @@ pub struct InitializeResult {
     pub process_id: u32,
     pub capabilities: Vec<String>,
     pub limits: ProtocolLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_identity: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -1,14 +1,25 @@
-use auqaflow_application::{RunService, ServiceError, StartRunInput};
-use auqaflow_core::{Run, RunId, Session, SessionId, StoredMessage, Workspace, WorkspaceId};
+use auqaflow_application::{
+    ProfileService, ProfileUpdatePatch, ProfileView, RunService, ServiceError, StartRunInput,
+};
+use auqaflow_core::{
+    ModelCapabilityOverrides, ProfileDuplicateMode, ProtocolFamily, Run, RunId, Session, SessionId,
+    StoredMessage, Workspace, WorkspaceId,
+};
 use auqaflow_protocol::{
-    CONFLICT, INTERNAL_ERROR, INVALID_CURSOR, INVALID_PARAMS, METHOD_NOT_FOUND, MessageInfo,
-    NOT_FOUND, NOT_INITIALIZED, ProtocolSession, RUN_CANCEL_METHOD, RUN_GET_METHOD,
-    RUN_START_METHOD, RUN_SUBSCRIBE_METHOD, RpcErrorObject, RpcRequest, RpcResponse,
-    RunCancelParams, RunCancelResult, RunGetParams, RunGetResult, RunInfo, RunStartParams,
-    RunStartResult, RunStateWire, RunSubscribeParams, RunSubscribeResult, SESSION_CREATE_METHOD,
-    SESSION_GET_METHOD, SESSION_LIST_METHOD, SessionCreateParams, SessionGetParams,
-    SessionGetResult, SessionInfo, SessionListParams, SessionListResult, WORKSPACE_OPEN_METHOD,
-    WorkspaceInfo, WorkspaceOpenParams, params_value,
+    CAP_CREDENTIAL, CAP_PROFILE, CONFLICT, CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD,
+    CredentialClearParams, CredentialClearResult, CredentialSetParams, CredentialSetResult,
+    INTERNAL_ERROR, INVALID_CURSOR, INVALID_PARAMS, METHOD_NOT_FOUND, MessageInfo,
+    ModelCapabilitiesInfo, ModelCapabilitiesPatch, NOT_FOUND, NOT_INITIALIZED,
+    PROFILE_DELETE_METHOD, PROFILE_IMPORT_METHOD, PROFILE_LIST_METHOD, PROFILE_UPDATE_METHOD,
+    ProfileDeleteParams, ProfileDeleteResult, ProfileImportParams, ProfileImportResult,
+    ProfileInfo, ProfileListParams, ProfileListResult, ProfileUpdateParams, ProfileUpdateResult,
+    ProtocolSession, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_START_METHOD, RUN_SUBSCRIBE_METHOD,
+    RpcErrorObject, RpcRequest, RpcResponse, RunCancelParams, RunCancelResult, RunGetParams,
+    RunGetResult, RunInfo, RunStartParams, RunStartResult, RunStateWire, RunSubscribeParams,
+    RunSubscribeResult, SESSION_CREATE_METHOD, SESSION_GET_METHOD, SESSION_LIST_METHOD,
+    STORE_IDENTITY_MISMATCH, SessionCreateParams, SessionGetParams, SessionGetResult, SessionInfo,
+    SessionListParams, SessionListResult, WORKSPACE_OPEN_METHOD, WorkspaceInfo,
+    WorkspaceOpenParams, params_value,
 };
 use auqaflow_storage::SqliteStore;
 use serde::de::DeserializeOwned;
@@ -19,6 +30,8 @@ type Service = RunService<SqliteStore>;
 pub async fn dispatch_service_request(
     session: &ProtocolSession,
     service: &Service,
+    profiles: &ProfileService<SqliteStore>,
+    server_store_identity: &str,
     request: &RpcRequest,
 ) -> RpcResponse {
     let id = Some(request.id.clone());
@@ -38,6 +51,44 @@ pub async fn dispatch_service_request(
             RpcErrorObject::new(
                 METHOD_NOT_FOUND,
                 "method requires negotiated protocol 1.1",
+                None,
+            ),
+        );
+    }
+    let is_profile_method = matches!(
+        request.method.as_str(),
+        PROFILE_IMPORT_METHOD | PROFILE_LIST_METHOD | PROFILE_UPDATE_METHOD | PROFILE_DELETE_METHOD
+    );
+    let is_credential_method = matches!(
+        request.method.as_str(),
+        CREDENTIAL_SET_METHOD | CREDENTIAL_CLEAR_METHOD
+    );
+    if (is_profile_method || is_credential_method) && !session.supports_v12_methods() {
+        return RpcResponse::failure(
+            id,
+            RpcErrorObject::new(
+                METHOD_NOT_FOUND,
+                "method requires negotiated protocol 1.2",
+                None,
+            ),
+        );
+    }
+    if is_profile_method && !session.supports_capability(CAP_PROFILE) {
+        return RpcResponse::failure(
+            id,
+            RpcErrorObject::new(
+                METHOD_NOT_FOUND,
+                "profile capability was not negotiated on this connection",
+                None,
+            ),
+        );
+    }
+    if is_credential_method && !session.supports_capability(CAP_CREDENTIAL) {
+        return RpcResponse::failure(
+            id,
+            RpcErrorObject::new(
+                METHOD_NOT_FOUND,
+                "credential capability was not negotiated on this connection",
                 None,
             ),
         );
@@ -183,6 +234,117 @@ pub async fn dispatch_service_request(
             })
             .await
         }
+        PROFILE_IMPORT_METHOD => {
+            run_typed::<ProfileImportParams, _, _>(request, |p| async move {
+                check_store_identity(&p.expected_store_identity, server_store_identity)?;
+                let duplicate = match p.on_duplicate.as_deref() {
+                    None | Some("reject") => ProfileDuplicateMode::Reject,
+                    Some("replace") => ProfileDuplicateMode::Replace,
+                    Some(_) => {
+                        return Err(ServiceError::InvalidInput(
+                            "on_duplicate must be 'reject' or 'replace'",
+                        ));
+                    }
+                };
+                let result = profiles.import_json(&p.json, duplicate).await?;
+                to_json_value(ProfileImportResult {
+                    profile: profile_info(&result.profile),
+                    created: result.created,
+                    replaced: result.replaced,
+                })
+            })
+            .await
+        }
+        PROFILE_LIST_METHOD => {
+            run_typed::<ProfileListParams, _, _>(request, |p| async move {
+                check_store_identity(&p.expected_store_identity, server_store_identity)?;
+                if let Some(id) = p.id.as_deref() {
+                    let found = profiles.find_profile_view(id).await?;
+                    return to_json_value(ProfileListResult {
+                        profiles: found.iter().map(profile_info).collect(),
+                    });
+                }
+                let list = profiles.list_profiles(p.limit).await?;
+                to_json_value(ProfileListResult {
+                    profiles: list.iter().map(profile_info).collect(),
+                })
+            })
+            .await
+        }
+        PROFILE_UPDATE_METHOD => {
+            run_typed::<ProfileUpdateParams, _, _>(request, |p| async move {
+                check_store_identity(&p.expected_store_identity, server_store_identity)?;
+                let protocol = match p.protocol.as_deref() {
+                    Some(label) => Some(
+                        ProtocolFamily::from_label(label)
+                            .ok_or(ServiceError::InvalidInput("unknown protocol family label"))?,
+                    ),
+                    None => None,
+                };
+                if protocol.is_none()
+                    && p.base_url.is_none()
+                    && p.model.is_none()
+                    && p.timeout_ms.is_none()
+                    && p.capabilities.is_none()
+                {
+                    return Err(ServiceError::InvalidInput(
+                        "profile.update requires at least one field to change",
+                    ));
+                }
+                let patch = ProfileUpdatePatch {
+                    protocol,
+                    base_url: p.base_url,
+                    model: p.model,
+                    timeout_ms: p.timeout_ms,
+                    capability_overrides: p.capabilities.map(capability_overrides),
+                };
+                let view = profiles.update_profile(&p.id, patch).await?;
+                to_json_value(ProfileUpdateResult {
+                    profile: profile_info(&view),
+                })
+            })
+            .await
+        }
+        PROFILE_DELETE_METHOD => {
+            run_typed::<ProfileDeleteParams, _, _>(request, |p| async move {
+                check_store_identity(&p.expected_store_identity, server_store_identity)?;
+                let result = profiles.delete_profile(&p.id).await?;
+                to_json_value(ProfileDeleteResult {
+                    id: result.id,
+                    deleted: result.deleted,
+                    credential_cleanup_pending: result.credential_cleanup_pending,
+                    pending_cleanup_count: result.pending_cleanup_count,
+                })
+            })
+            .await
+        }
+        CREDENTIAL_SET_METHOD => {
+            run_typed::<CredentialSetParams, _, _>(request, |p| async move {
+                check_store_identity(&p.expected_store_identity, server_store_identity)?;
+                let view = profiles
+                    .set_credential_checked(
+                        &p.profile_id,
+                        &p.secret,
+                        &p.expected_base_url,
+                        &p.expected_revision,
+                    )
+                    .await?;
+                to_json_value(CredentialSetResult {
+                    profile: profile_info(&view),
+                })
+            })
+            .await
+        }
+        CREDENTIAL_CLEAR_METHOD => {
+            run_typed::<CredentialClearParams, _, _>(request, |p| async move {
+                check_store_identity(&p.expected_store_identity, server_store_identity)?;
+                let view = profiles.clear_credential(&p.profile_id).await?;
+                to_json_value(CredentialClearResult {
+                    profile: profile_info(&view),
+                })
+            })
+            .await
+        }
         _ => {
             return RpcResponse::failure(
                 id,
@@ -212,6 +374,24 @@ where
     build(params).await
 }
 
+fn check_store_identity(expected: &str, server: &str) -> Result<(), ServiceError> {
+    if expected == server {
+        Ok(())
+    } else {
+        Err(ServiceError::StoreIdentityMismatch)
+    }
+}
+
+fn capability_overrides(patch: ModelCapabilitiesPatch) -> ModelCapabilityOverrides {
+    ModelCapabilityOverrides {
+        streaming: patch.streaming,
+        tool_use: patch.tool_use,
+        parallel_tool_calls: patch.parallel_tool_calls,
+        model_discovery: patch.model_discovery,
+        usage: patch.usage,
+    }
+}
+
 fn service_error(error: ServiceError) -> RpcErrorObject {
     match error {
         ServiceError::InvalidInput(message) => RpcErrorObject::new(INVALID_PARAMS, message, None),
@@ -228,9 +408,18 @@ fn service_error(error: ServiceError) -> RpcErrorObject {
             "event cursor is ahead of current run tail",
             Some(json!({ "cursor": cursor, "tail": tail })),
         ),
+        ServiceError::Conflict(message) => RpcErrorObject::new(CONFLICT, message, None),
         ServiceError::ShuttingDown => RpcErrorObject::new(
             CONFLICT,
             "daemon is shutting down and not accepting new runs",
+            None,
+        ),
+        ServiceError::VaultUnavailable => {
+            RpcErrorObject::new(INTERNAL_ERROR, "credential vault operation failed", None)
+        }
+        ServiceError::StoreIdentityMismatch => RpcErrorObject::new(
+            STORE_IDENTITY_MISMATCH,
+            "daemon store identity does not match the requested store identity",
             None,
         ),
         ServiceError::StoreLocked | ServiceError::Unavailable => {
@@ -325,6 +514,33 @@ fn run_info(run: &Run) -> RunInfo {
         started_at_ms: run.started_at_ms,
         finished_at_ms: run.finished_at_ms,
         last_event_seq: run.last_event_seq,
+    }
+}
+
+fn profile_info(view: &ProfileView) -> ProfileInfo {
+    ProfileInfo {
+        id: view.id.clone(),
+        protocol: view.protocol.as_str().to_owned(),
+        base_url: view.base_url.clone(),
+        model: view.model.clone(),
+        timeout_ms: view.timeout_ms,
+        capabilities: ModelCapabilitiesInfo {
+            streaming: view.capabilities.streaming,
+            tool_use: view.capabilities.tool_use,
+            parallel_tool_calls: view.capabilities.parallel_tool_calls,
+            model_discovery: view.capabilities.model_discovery,
+            usage: view.capabilities.usage,
+        },
+        credential_configured: view.credential_configured,
+        credential_cleanup_pending: view.credential_cleanup_pending,
+        revision: view.revision.clone(),
+        adapter_status: if view.adapter_implemented {
+            "implemented".to_owned()
+        } else {
+            "not_implemented".to_owned()
+        },
+        created_at_ms: view.created_at_ms,
+        updated_at_ms: view.updated_at_ms,
     }
 }
 

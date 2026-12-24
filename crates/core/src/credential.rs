@@ -53,7 +53,13 @@ impl fmt::Display for CredentialError {
 impl std::error::Error for CredentialError {}
 
 pub trait CredentialStore: Send + Sync {
+    fn set(
+        &self,
+        reference: &CredentialRef,
+        credential: &Credential,
+    ) -> Result<(), CredentialError>;
     fn resolve(&self, reference: &CredentialRef) -> Result<Option<Credential>, CredentialError>;
+    fn clear(&self, reference: &CredentialRef) -> Result<(), CredentialError>;
 }
 
 #[cfg(test)]

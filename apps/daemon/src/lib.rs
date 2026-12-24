@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use auqaflow_application::RunService;
-use auqaflow_core::StorageError;
+use auqaflow_application::{ProfileService, RunService};
+use auqaflow_core::{CredentialStore, StorageError};
 use auqaflow_platform::{
-    PipeSecurity, canonical_store_dir, create_pipe_server, current_logon_session, default_data_dir,
-    pipe_name, verify_pipe_client_peer,
+    PipeSecurity, WindowsCredentialVault, canonical_store_dir, create_pipe_server,
+    current_logon_session, default_data_dir, pipe_name, store_identity, verify_pipe_client_peer,
 };
 use auqaflow_protocol::{
     FrameDecoder, HEALTH_METHOD, INITIALIZE_METHOD, INVALID_REQUEST, MAX_FRAME_BYTES,
@@ -31,13 +31,27 @@ const DUPLICATE_INSTANCE_ERRORS: [i32; 3] = [5, 183, 231];
 
 static INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonConfig {
     pub endpoint: String,
     pub idle_grace: Duration,
     pub incomplete_frame_timeout: Duration,
     pub accept_workers: usize,
     pub data_dir: Option<PathBuf>,
+    pub vault: Option<Arc<dyn CredentialStore>>,
+}
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("endpoint", &self.endpoint)
+            .field("idle_grace", &self.idle_grace)
+            .field("incomplete_frame_timeout", &self.incomplete_frame_timeout)
+            .field("accept_workers", &self.accept_workers)
+            .field("data_dir", &self.data_dir)
+            .field("vault_override", &self.vault.is_some())
+            .finish()
+    }
 }
 
 impl Default for DaemonConfig {
@@ -48,6 +62,7 @@ impl Default for DaemonConfig {
             incomplete_frame_timeout: Duration::from_secs(5),
             accept_workers: 8,
             data_dir: None,
+            vault: None,
         }
     }
 }
@@ -129,6 +144,13 @@ where
         .await
         .map_err(|error| DaemonError::Task(error.to_string()))?
         .map_err(DaemonError::Io)?;
+    let store_key = {
+        let dir_for_key = data_dir.clone();
+        tokio::task::spawn_blocking(move || store_identity(&dir_for_key))
+            .await
+            .map_err(|error| DaemonError::Task(error.to_string()))?
+            .map_err(DaemonError::Io)?
+    };
     let pipe = pipe_name(&config.endpoint, logon.luid, &data_dir);
     let bootstrap = match create_pipe_server(&pipe, &security, true) {
         Ok(server) => server,
@@ -157,6 +179,19 @@ where
     ));
     service
         .recover_interrupted()
+        .await
+        .map_err(|error| DaemonError::Task(error.to_string()))?;
+    let vault: Arc<dyn CredentialStore> = config
+        .vault
+        .clone()
+        .unwrap_or_else(|| Arc::new(WindowsCredentialVault::new()));
+    let profile_service = Arc::new(ProfileService::new(
+        Arc::clone(&store),
+        vault,
+        store_key.clone(),
+    ));
+    profile_service
+        .retry_vault_cleanup()
         .await
         .map_err(|error| DaemonError::Task(error.to_string()))?;
 
@@ -195,6 +230,7 @@ where
             max_frame_bytes: MAX_FRAME_BYTES,
             incomplete_frame_timeout_ms: config.incomplete_frame_timeout.as_millis() as u64,
         },
+        store_identity: Some(store_key.clone()),
     });
     let (close_tx, close_rx) = watch::channel(false);
     let live_connections = Arc::new(AtomicUsize::new(0));
@@ -233,6 +269,8 @@ where
                             incomplete_timeout: config.incomplete_frame_timeout,
                             started_at,
                             service: Arc::clone(&service),
+                            profiles: Arc::clone(&profile_service),
+                            store_key: store_key.clone(),
                         };
                         let close_rx = close_rx.clone();
                         let live = Arc::clone(&live_connections);
@@ -256,6 +294,7 @@ where
 
     let _ = close_tx.send(true);
     let run_shutdown = service.shutdown_runs_checked().await;
+    let profile_shutdown = profile_service.shutdown_vault_ops().await;
     drop(incoming_rx);
     for handle in &accept_guard.0 {
         handle.abort();
@@ -275,6 +314,11 @@ where
     if let Err(error) = run_shutdown {
         return Err(DaemonError::Task(format!(
             "run shutdown did not drain cleanly before writer stop: {error}"
+        )));
+    }
+    if let Err(error) = profile_shutdown {
+        return Err(DaemonError::Task(format!(
+            "profile credential operations did not drain before writer stop: {error}"
         )));
     }
     if degraded_exit || service.is_degraded() {
@@ -326,6 +370,8 @@ struct ConnectionDeps {
     incomplete_timeout: Duration,
     started_at: Instant,
     service: Arc<RunService<SqliteStore>>,
+    profiles: Arc<ProfileService<SqliteStore>>,
+    store_key: String,
 }
 
 async fn handle_connection(
@@ -340,6 +386,8 @@ async fn handle_connection(
         incomplete_timeout,
         started_at,
         service,
+        profiles,
+        store_key,
     } = deps;
     if verify_pipe_client_peer(&server, expected_luid)
         .await
@@ -425,7 +473,7 @@ async fn handle_connection(
                         }
                         Ok(request) => {
                             tokio::select! {
-                                response = dispatch::dispatch_service_request(&session, &service, &request) => response,
+                                response = dispatch::dispatch_service_request(&session, &service, &profiles, &store_key, &request) => response,
                                 changed = close_rx.changed() => {
                                     let _ = changed;
                                     return;

@@ -135,7 +135,7 @@ CI note: this repository uses Git SHA-256 object format (64-character commit IDs
 - Running `auqaflowd.exe` directly prints exit code `10`: another daemon already owns that endpoint; clients should connect to the existing instance rather than starting more daemons.
 - Named pipes disappear automatically when their owning process exits; there is no socket file left behind. To clean up a manual test daemon still running, use Ctrl+C in its console or let its idle grace expire.
 
-## Durable sessions, mock runs and event replay (protocol 1.1)
+## Durable sessions, mock runs and event replay (protocol 1.1, extended in 1.2)
 
 The daemon persists workspaces, sessions, runs, messages and durable events in SQLite (`rusqlite`, bundled SQLite) using WAL mode, foreign keys and explicit versioned migrations in `schema_migrations`. All database work runs on one supervised writer OS thread behind a bounded queue, off the Tokio executor. `auqaflow-core` holds domain types and the `RunStore` port; `auqaflow-application` owns state transitions, policy and mock run supervision; `auqaflow-storage` implements the port. Neither the CLI nor `auqaflow-client` links SQLite.
 
@@ -153,7 +153,7 @@ The daemon persists workspaces, sessions, runs, messages and durable events in S
 
 ### RPC methods, capabilities and event replay
 
-Protocol version is now `1.1` (major `1` unchanged). `1.0` clients negotiate `1.0` and receive the existing `initialize`/`health` behavior only; `1.1` clients negotiate `1.1`. Server capabilities are `health`, `workspace`, `session`, `run`, `events`.
+Protocol version is now `1.2` (major `1` unchanged). `1.0` clients negotiate `1.0` and receive `initialize`/`health` only; `1.1` clients negotiate `1.1` with capabilities `health`, `workspace`, `session`, `run`, `events`. Protocol 1.2 adds capabilities `profile` and `credential` plus `store_identity` in `InitializeResult`; 1.0 and 1.1 clients never see 1.2 capabilities advertised and 1.2 methods return `METHOD_NOT_FOUND` on their connections.
 
 Methods added in 1.1: `workspace.open`, `session.create`, `session.list`, `session.get`, `run.start`, `run.get`, `run.cancel`, `run.subscribe`. They use typed JSON-RPC envelopes, preserve the 1 MiB frame cap, require `initialize` first and return structured errors (`-32602` invalid params/IDs, `-32004` not found, `-32005` request-key conflict, `-32006` invalid cursor).
 
@@ -237,17 +237,154 @@ $ErrorActionPreference = $prevEap
 Remove-Item -Recurse -Force $demoData, $demoWs -ErrorAction SilentlyContinue
 ```
 
+## Provider profiles and Windows credential vault (protocol 1.2 / AQ-004)
+
+Profiles configure a model-service protocol family, a validated canonical base URL, a manually chosen model, a timeout and optional capability overrides. They are managed only inside the daemon over RPC (`profile.import`, `profile.list`, `profile.update`, `profile.delete`) and never trigger network or model-discovery requests. Secrets are accepted write-only through `credential.set` and removed with `credential.clear` into Windows Credential Manager (`CredentialStore` port). No real API key or billable request is used by any test in this task.
+
+Protocol families and adapter status in this milestone:
+
+| `protocol` | Adapter status | Notes |
+| --- | --- | --- |
+| `openai-responses` | `not_implemented` | Distinct protocol family; profile import and validation work offline. |
+| `openai-chat` | `not_implemented` | OpenAI Chat Completions-compatible custom endpoints (e.g. DeepSeek). |
+| `anthropic-messages` | `not_implemented` | Anthropic Messages family. |
+| `gemini-generate-content` | `not_implemented` | Google Gemini GenerateContent family. |
+| `mock` | `implemented` | Deterministic offline mock provider retained for runs. |
+
+`ProfileInfo` returns sanitized data only: `id`, `protocol`, canonical `base_url`, `model`, `timeout_ms`, resolved `capabilities` (`streaming`, `tool_use`, `parallel_tool_calls`, `model_discovery`, `usage`), `credential_configured`, `credential_cleanup_pending` (whether retired vault entries still await deletion after a vault clear failure), `revision` (opaque profile generation token, regenerated on every insert/update/import-replace/set/clear/delete-recreate), `adapter_status` (`implemented` or `not_implemented`), and timestamps. It never returns the secret or internal vault reference.
+
+### Versioned JSON import format and endpoint rules
+
+Only format `auqaflow.profile/1` is accepted. Unknown fields (including any embedded key or `credential_ref`/script fields), wrong field types, unsupported `format` versions, invalid IDs, invalid models and out-of-range timeouts are rejected with `-32602` (`INVALID_PARAMS`) without echoing input content. A profile ID is 1..=64 ASCII characters, starting with an alphanumeric and containing only alphanumerics, `.`, `_` or `-`. `model` is trimmed, non-empty and at most 128 bytes. `timeout_ms` is 1..=600000 (1 ms to 10 minutes).
+
+Synthetic import example (tracked in `examples/profiles/openai-chat-synthetic.json`):
+
+```json
+{
+  "format": "auqaflow.profile/1",
+  "id": "synthetic-openai-chat",
+  "protocol": "openai-chat",
+  "base_url": "https://api.deepseek.com",
+  "model": "synthetic-chat-model",
+  "timeout_ms": 60000,
+  "capabilities": {
+    "streaming": true,
+    "tool_use": false,
+    "model_discovery": false
+  }
+}
+```
+
+Endpoint normalization and validation (`url` parser):
+
+- Only `https` and `http` are accepted. Plain `http` is restricted to loopback hosts: `localhost`, `127.0.0.0/8` (normalized by the parser, including forms like `127.1`) and `[::1]`.
+- Embedded userinfo (`user:pass@`, empty `@`), any query string (`?...`, preventing query credentials), fragments (`#...`), backslashes, control characters, leading/trailing spaces and port `0` or out-of-range ports are rejected. Error messages never echo the URL.
+- Canonical `base_url` lowercases scheme and host, removes default ports (`:443` for HTTPS, `:80` for HTTP), resolves `.`/`..` path segments via the URL parser and strips trailing path slashes: `HTTPS://API.DeepSeek.COM:443/` and `https://api.deepseek.com` both normalize to `https://api.deepseek.com`.
+- The 2,048-byte limit is enforced on the **canonical percent-encoded output** as well as the input, so any Unicode URL whose percent-encoded form would exceed 2,048 bytes is rejected on first normalization and every accepted canonical URL is bounded and re-normalizes to itself (`normalize_base_url(canonical) == canonical`).
+
+Duplicate, update and delete semantics:
+
+- `profile.import` without `--replace` (or `--on-duplicate reject`) fails on an existing ID with `-32005` (`CONFLICT`) and leaves the stored profile untouched. `--replace` (or `--on-duplicate replace`) updates it explicitly and returns `created: false, replaced: true`.
+- Updating a profile with an unchanged canonical `base_url` (including equivalent URL spellings) preserves its credential binding. Changing canonical `base_url` clears `credential_ref` and `credential_base_url` in the **same SQLite transaction** as the URL update, so the old credential can never be resolved for the new endpoint; old vault cleanup runs after commit.
+- `profile.delete` removes the row first in a SQL transaction and then best-effort deletes the vault entry. Recreating the same profile ID starts with no credential binding and can never resolve an old vault entry, even if vault cleanup failed before deletion.
+
+### Credential vault scoping, store identity verification and ordering
+
+- Vault entries are Windows Credential Manager generic credentials (`CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`) stored only by the daemon. Target names are namespaced as `auqaflow/v2/store=<store_key>/profile=<profile_id>/ref=<fresh_random_ref>` where `store_key` is the underlying directory identity (`winfs-<16hex volume serial>-<32hex file id>` from `GetFileInformationByHandleEx(FileIdInfo)`). Two data directories with the same profile ID and base URL never share a vault entry.
+- Store identity verification on **every profile and credential operation**: `initialize` responses carry `store_identity`. `DaemonClient` compares it against the locally computed identity of the requested `--data-dir` (in addition to the OS executable peer check and pipe name). All six typed methods (`profile.import/list/update/delete` and `credential.set/clear`) fail closed locally with `ClientError::StoreIdentityMismatch` (CLI exit code `5`) before sending any RPC when the handshake store identity mismatches or is unverified, and also require the negotiated `profile`/`credential` capability respectively. On the daemon, **all six RPCs require the non-optional parameter `expected_store_identity`** and verify it equals the daemon's actual store identity before calling any service method: absent fields fail `-32602` and mismatches return `-32007` (`STORE_IDENTITY_MISMATCH`). Protocol 1.2 clients that filtered out the relevant capability cannot use its methods; protocol 1.0/1.1 and health-only clients are unaffected.
+- Snapshot/credential pairing and revision preconditions:
+  - `ProviderProfile` carries an opaque `revision` token (`lower(hex(randomblob(16)))` in SQL) regenerated on **every** mutation and profile insertion. A→B→A endpoint edits, model updates, credential set/clear and delete/recreate all produce a new token.
+  - `credential.set` wire params include required `expected_base_url` and `expected_revision` preconditions in addition to `expected_store_identity`. `ProfileService` checks both under its serialization lock **before any vault write**, and the SQL bind transaction re-checks both (`WHERE`/row check CAS) while assigning a fresh `revision`. Stale or changed preconditions fail with `-32005` (`CONFLICT`) before touching the vault. The CLI fetches the target profile by **exact ID lookup** (`profile.list` with optional `id` param, exposed on CLI as `profile list --id <id>`) so profiles beyond the first 100 remain addressable, prints the approved endpoint on stderr (`approving credential for profile '<id>' at endpoint <base_url>`), and only then reads secret input (masked console, `--from-env` or stdin) and submits those exact `base_url` and `revision` values.
+  - Pair acquisition uses `ProfileService::acquire_bound_profile(id)` (atomic pair under one lock) or `resolve_snapshot_credential(&snapshot)` (rejects stale snapshots with `Conflict` instead of returning the current endpoint's credential). They return `BoundProfileCredential`, pairing a `ValidatedProfileSnapshot` and its `Option<Credential>`, and `ProviderAdapterFactory::build(&BoundProfileCredential)` / `ProviderRegistry::build_for_binding` carry that pair directly into adapter construction.
+- Durable vault reference journal and consistent write order (SQLite migration v3 `vault_ref_journal` table, serialized by `ProfileService`'s async mutex with all DB changes on the single-writer queue):
+  - Journal states per reference suffix: `pending_write` (recorded in SQLite **before** `vault.set` is called), `active` (referenced by a profile row) and `cleanup_pending` (retired and awaiting vault deletion). Migration v3 backfills existing v2 `credential_ref` bindings as `active` and assigns non-empty `revision` tokens, preserving live bindings across upgrades.
+  - `credential.set`: inserts `pending_write` journal row, writes the secret to the OS vault under a fresh random ref, then commits the DB `credential_ref` pointer (CAS on `base_url` + `revision`) and promotes the journal row to `active` and retires the previous active ref to `cleanup_pending` **in the same SQL transaction**. On commit, a cleanup pass deletes `cleanup_pending` vault entries and removes their journal rows. Vault set failure leaves the old valid binding and its vault entry untouched and cleans/marks the uncommitted ref for cleanup. Ambiguous DB bind errors re-read the row first so a committed pointer is kept, never deleted underneath a live binding.
+  - `credential.clear` and endpoint updates / deletes clear or retire the profile binding and mark old references `cleanup_pending` **atomically in one SQL transaction** first. Vault delete failures therefore leave only durable `cleanup_pending` rows that can never be resolved by any profile (`credential_configured: false` and `credential_cleanup_pending: true`).
+  - Cleanup retries run after every mutation, before `profile.list` results, at daemon startup before serving clients (`retry_vault_cleanup`) and via public `ProfileService::retry_vault_cleanup()`. Reconciliation also promotes any `pending_write` ref that actually reached the DB pointer to `active` and converts unreferenced `pending_write` orphans from crashes to `cleanup_pending`. Repeated `credential.clear` calls after vault recovery remove previously failed-to-delete vault entries and journal rows; remaining `cleanup_pending` rows are reported accurately in `credential_cleanup_pending`. Setting or updating a non-existent profile returns `-32004` (`NOT_FOUND`); repeated clears on an existing profile are idempotent. `profile.delete` results (`ProfileDeleteResult` and CLI output) include `credential_cleanup_pending` and `pending_cleanup_count` in addition to `id` and `deleted`: deletion attempts pending vault cleanup even when the row no longer exists. Calling `profile.delete` again on an already-deleted ID returns `deleted: false` (distinguishing row deletion from vault cleanup) and still retries cleanup, returning `credential_cleanup_pending: false` once vault recovery removes the entries.
+  - Child environment isolation for auto-started daemons: `ClientOptions.excluded_env_vars` (populated by CLI `credential set --from-env <VAR>`) is excluded (case-insensitively on Windows) from an explicit UTF-16 environment block built from a snapshot of parent variables and passed to `CreateProcessW` with `CREATE_UNICODE_ENVIRONMENT`. The selected secret variable never enters the spawned daemon process environment, platform variables such as `SystemRoot`/`TEMP`/`PATH` are retained, and the parent's own environment is never mutated. Masked interactive input aborts with an error **without reading any input** if echo cannot be disabled, and restores the original console mode on both successful and failed reads.
+  - Supervised credential set lifecycle and cancellation safety: `credential.set` runs the vault write, binding and reconciliation inside a lifecycle-owned detached Tokio task while the caller future only awaits its `oneshot` reply (holding a `Drop` guard that sets a shared cancel flag). Dropping or aborting the caller future, closing the client pipe, or starting daemon shutdown therefore **does not drop `op_lock` or abandon an in-flight `spawn_blocking(vault.set)` operation**. In-flight reference suffixes are tracked in a small mutex-protected set (`in_flight_refs`); every cleanup pass excludes them from SQL journal demotion and never calls `vault.clear` on them or deletes their journal rows. `retry_vault_cleanup` never blocks indefinitely behind a gated vault write (brief bounded `op_lock` wait, then a non-blocking pass excluding in-flight refs). After the blocking vault write finishes, a cancelled/shutdown set skips DB binding (preserving the old binding), marks its own journal ref `cleanup_pending`, removes it from `in_flight_refs` and cleans the just-written secret from the vault. On shutdown `ProfileService::shutdown_vault_ops` stops new admissions, cancels pending commits and drains all supervised inner tasks **without any give-up timeout**: the SQLite writer thread and exclusive `store.lock` stay held (and the store stays available to inner workers) until `active_tasks == 0` and the final journal pass finishes. Only then does `run_until` stop and join the writer thread and release `store.lock`, so a slow or gated vault write past 30 s can never cause store ownership to be handed to a new supervisor while a write can still execute.
+  - All vault OS calls run on Tokio's `spawn_blocking` pool. `Credential` and `CredentialSetParams`/`ProfileImportParams` redact secrets in `Debug`; RPC errors map vault failures to a static `-32603` message and never echo secret or import input strings. An in-memory `InMemoryCredentialVault` with failure injection is used by offline and named-pipe fault tests.
+
+### CLI commands for profiles and credentials
+
+All commands accept `--endpoint`, `--daemon-path`, `--data-dir`, `--startup-timeout-ms`, `--idle-grace-ms` and print sanitized JSON on stdout. Exit codes: `0` success, `3` structured RPC error (e.g. `-32602`, `-32004`, `-32005`, `-32603`), `5` store identity mismatch, `1` local input/startup failure, `2` clap argument syntax error. **There is intentionally no `--key` or `--secret` flag.**
+
+```powershell
+cargo build --workspace --locked
+$bin = ".\target\debug\auqaflow.exe"
+$demoDir = Join-Path $env:TEMP "auqaflow-profile-demo-$PID"
+$common = @("--endpoint", "profile-demo-$PID", "--data-dir", $demoDir)
+
+# Import from the tracked synthetic example (offline, no network requests)
+& $bin profile import --file ".\examples\profiles\openai-chat-synthetic.json" @common
+
+# Explicit duplicate resolution or update
+& $bin profile import --file ".\examples\profiles\openai-chat-synthetic.json" --replace @common
+& $bin profile import --file - --on-duplicate replace @common   # reads JSON from stdin
+
+# List, inspect and update (no network connections)
+& $bin profile list @common
+& $bin profile list --limit 10 @common
+& $bin profile update --id synthetic-openai-chat --model "manual-model-x" --timeout-ms 45000 @common
+& $bin profile update --id synthetic-openai-chat --tool-use true @common
+
+# Credential input options (keys never appear on the command line):
+# 1) Masked interactive console input (echo disabled on the Windows console):
+& $bin credential set --profile-id synthetic-openai-chat @common
+
+# 2) Explicit environment variable for automation (pass variable NAME only):
+$env:AQ_SYNTHETIC_DEMO_KEY = "sk-synthetic-not-a-real-key"
+& $bin credential set --profile-id synthetic-openai-chat --from-env AQ_SYNTHETIC_DEMO_KEY @common
+Remove-Item Env:AQ_SYNTHETIC_DEMO_KEY
+
+# 3) Piped stdin for non-interactive local scripts:
+"sk-synthetic-piped-key" | & $bin credential set --profile-id synthetic-openai-chat @common
+
+# Clear (idempotent on an existing profile) and delete
+& $bin credential clear --profile-id synthetic-openai-chat @common
+& $bin profile delete --id synthetic-openai-chat @common
+```
+
+Capability override updates can use the five boolean flags `--streaming`, `--tool-use`, `--parallel-tool-calls`, `--model-discovery` and `--usage` (`true`/`false`, mutually exclusive with `--capabilities-json`), which work identically under Windows PowerShell 5.1 and PowerShell 7+. When any of them or `--capabilities-json` is passed, the profile's capability override object is replaced as a whole (fields omitted inside it fall back to protocol defaults); `--capabilities-json '{}'` resets all overrides. Avoid raw JSON with double quotes directly on a PowerShell 5.1 command line because PS 5.1 strips inner quotes before invoking native executables; `profile import --file` avoids quoting issues entirely.
+
+Credential data locations: SQLite stores sanitized profiles plus the opaque `credential_ref`, its bound `credential_base_url`, `revision` and non-secret `vault_ref_journal` cleanup metadata inside `<data_dir>\state.db` (default `%LOCALAPPDATA%\auqaflow`). Secret blobs live only in Windows Credential Manager under targets `auqaflow/v2/store=.../profile=.../ref=...` and can be inspected per Windows user via `cmdkey /list`. Migrations are additive v1 → v2 → v3 and preserve existing M1/v2 data.
+
+Reproducing AQ-004 tests locally (all offline, synthetic keys, real named pipes and real CLI executables; the Windows vault test uses isolated targets and deletes every entry it creates):
+
+```powershell
+# Import validation, duplicates, URL rules, migrations, CAS binding, vault/DB failure ordering
+cargo test -p auqaflow-application --locked --test profile_service
+cargo test -p auqaflow-storage --locked --test profiles_store
+
+# Real Windows Credential Manager round trip in isolated test namespace with cleanup
+cargo test -p auqaflow-platform --locked --lib windows_credential
+
+# Provider registry boundary (duplicate rejection, mock build, no fallback for unimplemented adapters)
+cargo test -p auqaflow-providers --locked
+
+# Real CLI + daemon + Windows Credential Manager + M1 database migration + cross-store isolation + canary scan
+cargo test -p auqaflow-cli --locked --test profiles_e2e
+
+# Child process scoped environment probe and platform child env / console fail-closed tests
+cargo test -p auqaflow-cli --locked --test credential_env_probe
+cargo test -p auqaflow-platform --locked --test env_scope
+cargo test -p auqaflow-platform --locked --lib masked_session
+
+# Vault failure injection, direct RPC preconditions and mismatched-handshake fail-closed over real named pipes
+cargo test -p auqaflow-daemon --locked --test profiles_faults
+```
+
 ## Workspace layout
 
-- `crates/core` (`auqaflow-core`): domain message/response types and `Provider` / `CredentialStore` ports, with no HTTP, database, UI or Windows dependencies.
-- `crates/application` (`auqaflow-application`): use-case orchestration, workspace context loading, and synthetic test fixtures (`fixtures` module).
-- `crates/providers` (`auqaflow-providers`): provider adapters; currently the deterministic offline `MockProvider`.
-- `crates/storage` (`auqaflow-storage`): SQLite adapter (bundled rusqlite, WAL, foreign keys, migrations) with supervised bounded single-writer thread and exclusive store lock.
-- `crates/protocol` (`auqaflow-protocol`): portable JSON-RPC 2.0 envelopes, 1 MiB little-endian framing, version/capability negotiation and schema/TypeScript export (no Windows APIs).
-- `crates/platform` (`auqaflow-platform`): Windows named pipe creation with logon-SID DACL and remote-client rejection, logon session queries and process peer verification.
-- `crates/client` (`auqaflow-client`): RPC connection with request-id correlation, peer checks and on-demand daemon startup orchestration.
-- `apps/daemon` (`auqaflowd`): local RPC daemon process and lifecycle runner.
-- `apps/cli` (`auqaflow`): command-line client with the `health` command.
+- `crates/core` (`auqaflow-core`): domain message/response and provider-profile types (`profile` module with URL/model/timeout validation and immutable `ValidatedProfileSnapshot`), `Provider` / `CredentialStore` (set/resolve/clear) / `RunStore` ports; no HTTP client, SQLite, UI or Windows dependencies (uses the `url` parser for URL validation).
+- `crates/application` (`auqaflow-application`): run orchestration, profile use cases and vault/DB binding coordination (`profiles` module with `ProfileService` and failure-injectable `InMemoryCredentialVault`), and synthetic test fixtures (`fixtures` module).
+- `crates/providers` (`auqaflow-providers`): deterministic offline `MockProvider` plus `ProviderRegistry` / `ProviderAdapterFactory` registration boundary (rejects duplicate protocol registrations and never falls back to mock for unimplemented adapters).
+- `crates/storage` (`auqaflow-storage`): SQLite adapter (bundled rusqlite, WAL, foreign keys, migrations v1 and v2 for sanitized `provider_profiles` and credential reference metadata) with supervised bounded single-writer thread and exclusive store lock.
+- `crates/protocol` (`auqaflow-protocol`): portable JSON-RPC 2.0 envelopes, 1 MiB little-endian framing, version/capability negotiation (`1.0`, `1.1`, `1.2`, store identity field) and schema/TypeScript export (no Windows APIs).
+- `crates/platform` (`auqaflow-platform`): Windows named pipes with logon-SID DACL and peer verification, volume/FileId `store_identity`, Windows Credential Manager vault adapter (`WindowsCredentialVault`), masked console input and detached process spawning.
+- `crates/client` (`auqaflow-client`): RPC connection with request-id correlation, peer checks, store-identity handshake verification before credential calls and typed profile/credential methods.
+- `apps/daemon` (`auqaflowd`): local RPC daemon process and lifecycle runner wiring `RunService` and `ProfileService` with the Windows vault (or injected test vault).
+- `apps/cli` (`auqaflow`): command-line client with `health`, `workspace`, `session`, `run`, `profile` and `credential` commands.
 - `packages/client-ts`: generated protocol JSON Schema and TypeScript wire types.
 
 ## 中文
@@ -478,15 +615,119 @@ $ErrorActionPreference = $prevEap
 Remove-Item -Recurse -Force $demoData, $demoWs -ErrorAction SilentlyContinue
 ```
 
+### 模型服务配置与 Windows 凭据库（协议 1.2 / AQ-004）
+
+Profile（模型服务配置）指定协议族、校验后的规范化 `base_url`、手动选择的模型、超时与可选能力覆盖。全部操作通过 daemon 内 RPC（`profile.import`、`profile.list`、`profile.update`、`profile.delete`）完成，**配置与导入过程绝不发起任何网络或模型发现请求**。密钥只通过 `credential.set` 只写地进入 daemon 的 Windows 凭据管理器（`CredentialStore` 端口），通过 `credential.clear` 清除。本任务的测试不使用任何真实密钥或计费请求。
+
+当前协议族与适配器状态：
+
+| `protocol` | `adapter_status` | 说明 |
+| --- | --- | --- |
+| `openai-responses` | `not_implemented` | 独立的 OpenAI Responses 协议族；本任务可离线导入与管理配置。 |
+| `openai-chat` | `not_implemented` | OpenAI Chat Completions 兼容端点（如 DeepSeek 自定义地址）。 |
+| `anthropic-messages` | `not_implemented` | Anthropic Messages 协议族。 |
+| `gemini-generate-content` | `not_implemented` | Google Gemini GenerateContent 协议族。 |
+| `mock` | `implemented` | 保留的确定性离线 mock provider。 |
+
+`ProfileInfo` 只返回脱敏字段：`id`、`protocol`、规范化 `base_url`、`model`、`timeout_ms`、解析后的 `capabilities`（`streaming`、`tool_use`、`parallel_tool_calls`、`model_discovery`、`usage`）、`credential_configured`、`credential_cleanup_pending`（是否有已退役 vault 条目因删除失败仍待清理）、`revision`（不透明配置代次令牌，每次插入/更新/覆盖导入/set/clear/删除重建都会生成新值）、`adapter_status` 与时间戳，绝不返回密钥或内部 vault 引用。
+
+#### 版本化 JSON 导入格式与端点规则
+
+只接受 `format = "auqaflow.profile/1"`。未知字段（包括内嵌密钥、`credential_ref`、脚本等字段）、字段类型错误、不支持的版本、非法 ID/模型/超时均以 `-32602`（`INVALID_PARAMS`）拒绝且不回显输入内容。Profile ID 为 1..=64 个 ASCII 字符，以字母或数字开头，可含字母数字与 `.`、`_`、`-`。`model` 去首尾空格后非空且不超过 128 字节。`timeout_ms` 范围为 1..=600000（1 毫秒到 10 分钟）。
+
+示例文件位于已跟踪的 `examples/profiles/openai-chat-synthetic.json`（JSON 内容同上英文节示例）。
+
+端点校验与规范化（使用 `url` 解析器）：
+
+- 仅允许 `https` 与 `http`；明文 `http` 仅限本机回环主机 `localhost`、`127.0.0.0/8`（含 `127.1` 等会被解析器归一化的写法）和 `[::1]`。
+- 拒绝内嵌 userinfo（含空用户名 `https://@...`）、任何查询串 `?...`（杜绝 query 凭证）、fragment `#...`、反斜杠、控制字符、首尾空格以及端口 `0` 或超出 `1..=65535` 的端口；错误信息绝不回显 URL。
+- 规范化结果统一 scheme 与主机为小写、去掉默认端口（HTTPS 443、HTTP 80）、经解析器消解 `.`/`..` 路径段并去除路径末尾斜杠（如 `HTTPS://API.DeepSeek.COM:443/` 与 `https://api.deepseek.com` 都归一为 `https://api.deepseek.com`）。
+- 2,048 字节上限同时作用于输入与**规范化后的百分号编码结果**：任何规范化后超过 2,048 字节的 Unicode URL 第一次就会被拒绝，所有被接受的规范化 URL 都有界且满足 `normalize_base_url(canonical) == canonical` 自洽回环。
+
+重复、更新与删除语义：
+
+- `profile.import` 默认（或 `--on-duplicate reject`）遇到已有 ID 返回 `-32005`（`CONFLICT`，CLI 退出码 3），不改动原配置。加 `--replace`（或 `--on-duplicate replace`）显式覆盖，返回 `created: false, replaced: true`。
+- 更新时若规范化后的 `base_url` 未变（含等价 URL 写法）则保留凭据绑定；若 `base_url` 改变，则在**同一个 SQLite 事务**中更新 URL、生成新 `revision`、清空 `credential_ref` / `credential_base_url` 并把旧引用标记为日志 `cleanup_pending`，随后执行 vault 清理通道。删除先在一个事务中删行并在同一事务中退役其引用，再清理 vault；即使 vault 删除失败，删除后重建同 ID profile 也绝不绑定旧凭据。
+
+#### 凭据库命名空间、存储身份核验、代次配对与清理日志
+
+- vault 条目为 Windows 凭据管理器 Generic 凭据（`CRED_TYPE_GENERIC`、`CRED_PERSIST_LOCAL_MACHINE`），TargetName 形如 `auqaflow/v2/store=<store_key>/profile=<profile_id>/ref=<每次set新生成的随机ref>`。其中 `store_key` 为底层目录对象身份（`winfs-<16位hex卷序列号>-<32位hex文件ID>`，来自 `GetFileInformationByHandleEx(FileIdInfo)`）。不同数据目录下相同 profile ID 与 URL 的凭据完全隔离。
+- **所有 profile 与凭据方法**的 store identity 核验：`initialize` 返回 `store_identity`；`DaemonClient` 的全部 6 个 profile/credential 方法在握手身份与本地目录对象身份不一致或未验证时，在发送任何 RPC 前直接 fail-closed 返回 `StoreIdentityMismatch`（CLI 退出码 `5`），并检查对应的 `profile`/`credential` capability 已协商。daemon 端对全部 6 个 RPC 强制要求非可选参数 `expected_store_identity` 并与本进程真实 store identity 比对：缺字段返回 `-32602`，不匹配返回 `-32007`（`STORE_IDENTITY_MISMATCH`），均在调用服务前拦截。1.0/1.1 和纯 health 客户端不受影响。
+- 快照/凭据配对与 `revision` 前置条件：
+  - 每个 profile 带 `revision` 不透明令牌（SQL `lower(hex(randomblob(16)))`），每次配置或凭据变更及重建都会更新；A→B→A 端点改回也无法绕过。
+  - `credential.set` 参数强制包含 `expected_base_url` 与 `expected_revision`。`ProfileService` 在序列化锁内、**任何 vault 写入之前**校验二者，SQL 绑定事务内再次 CAS 核对并同时写入新 `revision`；过期或不符一律返回 `-32005`（`CONFLICT`）。CLI 先从 daemon 读取 profile，向 stderr 打印 `approving credential for profile '<id>' at endpoint <base_url>` 展示批准的端点，然后才读取密钥（掩码终端、`--from-env` 或 stdin）并提交刚才展示的那组 `base_url` 和 `revision`。
+  - 配对获取接口为 `acquire_bound_profile(id)`（一把锁内原子取得快照与对应凭据）与 `resolve_snapshot_credential(&snapshot)`（快照代次过期时返回 `Conflict` 拒绝，绝不返回新端点凭据），返回 `BoundProfileCredential`（`ValidatedProfileSnapshot` + `Option<Credential>`）。`ProviderAdapterFactory::build(&BoundProfileCredential)` / `build_for_binding` 把这对数据直接传入适配器构建接口。
+- 持久化清理日志与一致的写入顺序（SQLite 迁移 v3 新增 `vault_ref_journal` 表，配合 `ProfileService` 异步互斥锁与单写线程）：
+  - 日志按引用后缀记录 `pending_write`（在 `vault.set` **之前**先落库）、`active`（被 profile 引用）与 `cleanup_pending`（已退役待删）三种状态。迁移 v3 会把已有 v2 `credential_ref` 回填为 `active` 并生成非空 `revision`，升级不误伤已有有效绑定。
+  - `credential.set`：先写 `pending_write` 日志 -> 写 OS vault 新随机 ref -> 在一个 SQL 事务内按 `base_url` + `revision` CAS 更新 DB 指针、提升新日志为 `active`、退役旧引用为 `cleanup_pending` -> 提交后执行清理通道删除 `cleanup_pending` 条目。vault 写失败保留原有效绑定与旧 vault 条目不动并清理/标记未提交 ref；数据库提交歧义时先回读确认是否已提交，绝不删掉可能已生效的新密钥。
+  - `credential.clear`、改端点与删除在**同一 SQL 事务**内先清/改绑定并把旧引用标记 `cleanup_pending`；vault 删除失败只留下持久化 `cleanup_pending` 记录，profile 已无法再解析旧密钥，返回 `credential_configured: false` 且 `credential_cleanup_pending: true` 准确报告待清理状态。
+  - 每次变更后、`profile.list` 返回前、daemon 启动接受客户端前（`retry_vault_cleanup`）以及手动调用 `ProfileService::retry_vault_cleanup()` 都会重试清理。对账会把实际已写入 DB 指针的 `pending_write` 恢复为 `active`，把崩溃遗留但未被引用的 `pending_write` 孤儿转为 `cleanup_pending` 后从 vault 删除。vault 恢复后重复 `credential.clear` 即可彻底清掉上次未删掉的 vault 条目和日志记录。对已存在 profile 重复 clear 幂等成功；对不存在 profile 的 set/update 返回 `-32004`（`NOT_FOUND`）。`profile.delete` 结果新增 `credential_cleanup_pending` 与 `pending_cleanup_count`：即使 profile 行已不在也会先尝试清理并报告剩余待删项；对已删除 ID 重复 delete 返回 `deleted: false`（区分行删除与清理），同时继续重试清理直到 vault 恢复后返回 `credential_cleanup_pending: false`。
+  - 自动拉起 daemon 的子进程环境隔离：CLI `credential set --from-env <VAR>` 会把变量名放入 `ClientOptions.excluded_env_vars`，客户端从父环境快照构建显式 UTF-16 环境块（不修改父进程环境），排除该变量（Windows 大小写不敏感）后通过 `CreateProcessW` + `CREATE_UNICODE_ENVIRONMENT` 传给子进程，保留 `SystemRoot`、`TEMP`、`PATH` 等必要平台变量，密钥不会留在长期 daemon 的环境变量里。交互式掩码输入若关闭回显失败会立即中止且**不读取任何输入**；读取成功或失败都会恢复原控制台模式。
+  - 受监管的凭据写入与取消安全：`credential.set` 的 vault 写入、绑定与对账在生命周期自持的独立 Tokio 任务中执行，外层调用 future 只等待 `oneshot` 结果并持有设置共享取消标志的 `Drop` 守卫。因此丢弃/abort 调用任务、客户端断开或启动 daemon 关闭都不会中途丢弃 `op_lock` 或丢下仍在执行的 `spawn_blocking(vault.set)`。在途引用后缀保存在互斥保护的集合中，所有清理通道在 SQL 对账与 vault 清理中都排除在途引用、绝不删除其日志记录。`retry_vault_cleanup` 对仍在阻塞的 vault 写不会无限等待（先做有界 `op_lock` 等待，超时后走排除在途引用的非阻塞清理）。阻塞写结束后，若已被取消或正在关闭则跳过绑定提交（保留原绑定），把自己的日志项标记 `cleanup_pending` 并移出在途集合后清理刚写入的密钥。daemon 关闭时 `shutdown_vault_ops` 先停止新准入并标记取消所有待提交写入，随后**不设放弃所有权 deadline 地**排空全部受监管任务：只要还有 vault 写可能执行（即使超过 30 秒），SQLite 写线程与独占 `store.lock` 都保持持有、store 队列对内层任务可用，直到 `active_tasks == 0` 且最终日志对账完成后才停止并 join 写线程、释放 `store.lock`。因此慢 vault 写绝不会导致 store 所有权在写入仍执行时交给新监督者。
+  - CLI 为 `credential set` 通过 `profile.list` 的可选 `id` 参数（CLI 对应 `profile list --id <id>`）做精确 ID 查询，不再只拉前 100 条，因此第 101 个及以后的 profile 同样可以正常配置凭据。
+  - 所有阻塞 vault 调用放在 Tokio `spawn_blocking` 线程池执行。`Credential` 及 `CredentialSetParams`、`ProfileImportParams` 的 `Debug` 均脱敏；vault 失败映射为固定文案的 `-32603` 错误。测试使用可注入 set/resolve/clear 故障的内存 `InMemoryCredentialVault` 与合成 canary 密钥。
+
+#### CLI 命令与本地数据位置
+
+所有命令支持 `--endpoint`、`--daemon-path`、`--data-dir`、`--startup-timeout-ms`、`--idle-grace-ms`，成功时向 stdout 输出脱敏 JSON。退出码：`0` 成功、`3` 结构化 RPC 错误、`5` 存储身份不匹配、`1` 本地输入或启动失败、`2` 参数语法错误。**刻意不提供 `--key` / `--secret` 参数。**
+
+```powershell
+cargo build --workspace --locked
+$bin = ".\target\debug\auqaflow.exe"
+$demoDir = Join-Path $env:TEMP "auqaflow-profile-demo-zh-$PID"
+$common = @("--endpoint", "profile-demo-zh-$PID", "--data-dir", $demoDir)
+
+# 从示例文件导入、显式覆盖与查询更新（全部离线，不访问模型 API）
+& $bin profile import --file ".\examples\profiles\openai-chat-synthetic.json" @common
+& $bin profile import --file ".\examples\profiles\openai-chat-synthetic.json" --replace @common
+& $bin profile list @common
+& $bin profile update --id synthetic-openai-chat --model "manual-model-x" --timeout-ms 45000 @common
+& $bin profile update --id synthetic-openai-chat --tool-use true @common
+
+# 凭据输入方式（密钥绝不进入命令行参数）：
+# 1) 交互式终端掩码输入（Windows 控制台关闭回显）：
+& $bin credential set --profile-id synthetic-openai-chat @common
+
+# 2) 自动化环境变量方式（只传变量名）：
+$env:AQ_SYNTHETIC_DEMO_KEY = "sk-synthetic-not-a-real-key"
+& $bin credential set --profile-id synthetic-openai-chat --from-env AQ_SYNTHETIC_DEMO_KEY @common
+Remove-Item Env:AQ_SYNTHETIC_DEMO_KEY
+
+# 3) 非交互管道 stdin 输入：
+"sk-synthetic-piped-key" | & $bin credential set --profile-id synthetic-openai-chat @common
+
+# 清除（已存在 profile 上幂等）与删除
+& $bin credential clear --profile-id synthetic-openai-chat @common
+& $bin profile delete --id synthetic-openai-chat @common
+```
+
+能力覆盖更新可使用 5 个布尔开关 `--streaming`、`--tool-use`、`--parallel-tool-calls`、`--model-discovery`、`--usage`（取值 `true`/`false`，与 `--capabilities-json` 互斥），在 Windows PowerShell 5.1 和 PowerShell 7+ 下行为完全一致。传入任一开关或 `--capabilities-json` 时会整体替换该 profile 的能力覆盖对象（未指定的字段回退到协议族默认值）；`--capabilities-json '{}'` 可清空全部覆盖。在 PowerShell 5.1 命令行上不要直接写带双引号的内联 JSON（PS 5.1 传给 exe 前会吞掉内层双引号）；配置文件用 `profile import --file` 导入最稳妥。
+
+本地数据位置：SQLite 在 `<data_dir>\state.db`（默认 `%LOCALAPPDATA%\auqaflow`）中只保存脱敏 profile 与 `credential_ref` / `credential_base_url` / `revision` 及不含密钥的 `vault_ref_journal` 清理元数据；密钥内容只存于 Windows 凭据管理器 `auqaflow/v2/store=.../profile=.../ref=...` 目标下，可用 `cmdkey /list` 查看目标名（不会显示密钥明文）。迁移按 v1 → v2 → v3 增量执行，保留全部 M1 与 v2 数据。
+
+复现 AQ-004 测试（全部离线、合成密钥、真实管道与真实 CLI 可执行文件）：
+
+```powershell
+cargo test -p auqaflow-application --locked --test profile_service
+cargo test -p auqaflow-storage --locked --test profiles_store
+cargo test -p auqaflow-platform --locked --lib windows_credential
+cargo test -p auqaflow-platform --locked --lib masked_session
+cargo test -p auqaflow-platform --locked --test env_scope
+cargo test -p auqaflow-providers --locked
+cargo test -p auqaflow-cli --locked --test profiles_e2e
+cargo test -p auqaflow-cli --locked --test credential_env_probe
+cargo test -p auqaflow-daemon --locked --test profiles_faults
+```
+
 ### 目录结构
 
-- `crates/core`（`auqaflow-core`）：领域消息与响应类型、`Provider` 和 `CredentialStore` 接口，不依赖 HTTP、数据库、UI 或 Windows API。
-- `crates/application`（`auqaflow-application`）：用例编排、工作区上下文加载与合成测试 fixture（`fixtures` 模块）。
-- `crates/providers`（`auqaflow-providers`）：模型供应商适配层，当前包含确定性的离线 `MockProvider`。
-- `crates/storage`（`auqaflow-storage`）：SQLite 存储适配器（bundled rusqlite、WAL、外键、版本迁移），含受监督的有界单写线程与 store 独占锁。
-- `crates/protocol`（`auqaflow-protocol`）：跨平台的 JSON-RPC 2.0 信封、1 MiB 小端分帧、版本/能力协商与 Schema/TypeScript 导出（不含 Windows API）。
-- `crates/platform`（`auqaflow-platform`）：带 logon SID DACL 与远端拒绝的 Windows 命名管道创建、登录会话查询与进程对端身份校验。
-- `crates/client`（`auqaflow-client`）：带请求 ID 关联、对端校验和按需启动编排的 RPC 客户端。
-- `apps/daemon`（`auqaflowd`）：本地 RPC daemon 进程与生命周期循环。
-- `apps/cli`（`auqaflow`）：带 `health` 命令的命令行客户端。
+- `crates/core`（`auqaflow-core`）：消息与响应领域类型、provider profile 模型（`profile` 模块含 URL/模型/超时校验与不可变 `ValidatedProfileSnapshot`），以及 `Provider`、`CredentialStore`（set/resolve/clear）和 `RunStore` 端口；不含 HTTP 客户端、SQLite、UI 或 Windows API（仅用 `url` 解析器做 URL 校验）。
+- `crates/application`（`auqaflow-application`）：运行编排与 profile 用例和 vault/DB 绑定协调（`profiles` 模块含 `ProfileService` 与可注入故障的 `InMemoryCredentialVault`），以及合成测试 fixture（`fixtures` 模块）。
+- `crates/providers`（`auqaflow-providers`）：确定性离线 `MockProvider` 与 `ProviderRegistry` / `ProviderAdapterFactory` 注册边界（拒绝重复协议注册，未实现适配器绝不回退到 mock）。
+- `crates/storage`（`auqaflow-storage`）：SQLite 适配器（bundled rusqlite、WAL、外键、迁移 v1 与 profile 表迁移 v2），含受监督的有界单写线程与 store 独占锁。
+- `crates/protocol`（`auqaflow-protocol`）：跨平台 JSON-RPC 2.0 信封、1 MiB 小端分帧、版本与 capability 协商（1.0/1.1/1.2 与 store identity 字段）及 Schema/TypeScript 导出（不含 Windows API）。
+- `crates/platform`（`auqaflow-platform`）：带 logon SID DACL 的 Windows 命名管道与进程对端校验、基于卷序列号/FileId 的 `store_identity`、Windows 凭据管理器适配器（`WindowsCredentialVault`）、控制台掩码输入与分离进程启动。
+- `crates/client`（`auqaflow-client`）：带请求 ID 关联、对端校验、凭据调用前 store identity 握手核验及 profile/credential 类型化方法的 RPC 客户端。
+- `apps/daemon`（`auqaflowd`）：本地 RPC daemon 进程与生命周期循环，将 `RunService` 与 `ProfileService` 接入 Windows vault（或测试注入 vault）。
+- `apps/cli`（`auqaflow`）：包含 `health`、`workspace`、`session`、`run`、`profile` 与 `credential` 命令的命令行客户端。
 - `packages/client-ts`：生成的协议 JSON Schema 与 TypeScript 线类型。

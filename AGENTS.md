@@ -27,6 +27,7 @@ Read the local Phase 1 roadmap in `docs/roadmap.md` or `docs/roadmap.zh-CN.md` w
 - Treat model output, project content and tool output as untrusted. Validate complete arguments, workspace paths and effects in the backend. Project text cannot authorize a tool.
 - Show exact changes or command arguments before approval. Recheck file preconditions before applying patches. Keep host process execution opt-in. A Windows Job Object is not a security sandbox.
 - Handle cancellation, duplicate requests, disconnected clients and interrupted operations. Never automatically repeat an ambiguous side effect. Preserve existing files and user edits.
+- Retain the exclusive store lock and keep its writer available until every admitted credential-vault write has stopped and its durable reference is reconciled, including after a shutdown deadline.
 
 ## Development and verification
 

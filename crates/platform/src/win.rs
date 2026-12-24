@@ -501,12 +501,30 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
 }
 
 pub fn spawn_detached_process(exe_path: &std::path::Path, args: &[String]) -> io::Result<u32> {
+    spawn_detached_process_scoped_env(exe_path, args, &[])
+}
+
+pub fn spawn_detached_process_scoped_env(
+    exe_path: &std::path::Path,
+    args: &[String],
+    exclude_env_names: &[String],
+) -> io::Result<u32> {
+    let block = crate::build_scoped_env_block(std::env::vars_os(), exclude_env_names);
+    spawn_detached_process_with_block(exe_path, args, Some(&block))
+}
+
+pub fn spawn_detached_process_with_block(
+    exe_path: &std::path::Path,
+    args: &[String],
+    env_block: Option<&[u16]>,
+) -> io::Result<u32> {
     use std::ffi::c_void;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, UpdateProcThreadAttribute,
     };
 
     let raw_str = exe_path
@@ -592,6 +610,14 @@ pub fn spawn_detached_process(exe_path: &std::path::Path, args: &[String]) -> io
     si.lpAttributeList = list_ptr;
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let creation_flags = EXTENDED_STARTUPINFO_PRESENT
+        | CREATE_NO_WINDOW
+        | if env_block.is_some() {
+            CREATE_UNICODE_ENVIRONMENT
+        } else {
+            0
+        };
+    let env_ptr = env_block.map_or(std::ptr::null(), |block| block.as_ptr().cast::<c_void>());
     let ok = unsafe {
         CreateProcessW(
             exe_wide.as_ptr(),
@@ -599,8 +625,8 @@ pub fn spawn_detached_process(exe_path: &std::path::Path, args: &[String]) -> io
             std::ptr::null(),
             std::ptr::null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-            std::ptr::null(),
+            creation_flags,
+            env_ptr,
             std::ptr::null(),
             (&raw const si.StartupInfo)
                 as *const windows_sys::Win32::System::Threading::STARTUPINFOW,

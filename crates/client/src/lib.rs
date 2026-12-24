@@ -22,8 +22,15 @@ pub enum ClientError {
     TrailingResponseData,
     Disconnected,
     TruncatedFrame,
-    StartupTimeout { timeout_ms: u64, detail: String },
+    StartupTimeout {
+        timeout_ms: u64,
+        detail: String,
+    },
     PeerRejected(String),
+    StoreIdentityMismatch {
+        expected: String,
+        actual: Option<String>,
+    },
     InvalidConfiguration(String),
 }
 
@@ -52,6 +59,10 @@ impl fmt::Display for ClientError {
                 )
             }
             Self::PeerRejected(message) => write!(f, "daemon peer rejected: {message}"),
+            Self::StoreIdentityMismatch { expected, actual } => write!(
+                f,
+                "daemon store identity mismatch: intended {expected}, daemon reported {actual:?}"
+            ),
             Self::InvalidConfiguration(message) => {
                 write!(f, "invalid client configuration: {message}")
             }

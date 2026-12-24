@@ -4,16 +4,22 @@ use schemars::generate::{SchemaGenerator, SchemaSettings};
 use serde_json::{Map, Value, json};
 
 use crate::envelope::{RpcErrorObject, RpcRequest, RpcResponse};
+use crate::profiles::{
+    CredentialClearParams, CredentialClearResult, CredentialSetParams, CredentialSetResult,
+    ProfileDeleteParams, ProfileDeleteResult, ProfileImportParams, ProfileImportResult,
+    ProfileListParams, ProfileListResult, ProfileUpdateParams, ProfileUpdateResult,
+};
 use crate::runs::{
     RunCancelParams, RunCancelResult, RunGetParams, RunGetResult, RunStartParams, RunStartResult,
     RunSubscribeParams, RunSubscribeResult, SessionCreateParams, SessionGetParams,
     SessionGetResult, SessionListParams, SessionListResult, WorkspaceOpenParams,
 };
 use crate::types::{
-    HealthParams, HealthResult, InitializeParams, InitializeResult, MAX_FRAME_BYTES,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_START_METHOD,
-    RUN_SUBSCRIBE_METHOD, SESSION_CREATE_METHOD, SESSION_GET_METHOD, SESSION_LIST_METHOD,
-    WORKSPACE_OPEN_METHOD,
+    CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD, HealthParams, HealthResult, InitializeParams,
+    InitializeResult, MAX_FRAME_BYTES, PROFILE_DELETE_METHOD, PROFILE_IMPORT_METHOD,
+    PROFILE_LIST_METHOD, PROFILE_UPDATE_METHOD, PROTOCOL_MAJOR, PROTOCOL_MINOR, RUN_CANCEL_METHOD,
+    RUN_GET_METHOD, RUN_START_METHOD, RUN_SUBSCRIBE_METHOD, SESSION_CREATE_METHOD,
+    SESSION_GET_METHOD, SESSION_LIST_METHOD, WORKSPACE_OPEN_METHOD,
 };
 
 pub struct GeneratedArtifacts {
@@ -47,6 +53,30 @@ pub fn generate_artifacts() -> GeneratedArtifacts {
     let run_cancel_r = schema_value(&mut generator, |g| g.subschema_for::<RunCancelResult>());
     let run_subscribe_p = schema_value(&mut generator, |g| g.subschema_for::<RunSubscribeParams>());
     let run_subscribe_r = schema_value(&mut generator, |g| g.subschema_for::<RunSubscribeResult>());
+    let profile_import_p =
+        schema_value(&mut generator, |g| g.subschema_for::<ProfileImportParams>());
+    let profile_import_r =
+        schema_value(&mut generator, |g| g.subschema_for::<ProfileImportResult>());
+    let profile_list_p = schema_value(&mut generator, |g| g.subschema_for::<ProfileListParams>());
+    let profile_list_r = schema_value(&mut generator, |g| g.subschema_for::<ProfileListResult>());
+    let profile_update_p =
+        schema_value(&mut generator, |g| g.subschema_for::<ProfileUpdateParams>());
+    let profile_update_r =
+        schema_value(&mut generator, |g| g.subschema_for::<ProfileUpdateResult>());
+    let profile_delete_p =
+        schema_value(&mut generator, |g| g.subschema_for::<ProfileDeleteParams>());
+    let profile_delete_r =
+        schema_value(&mut generator, |g| g.subschema_for::<ProfileDeleteResult>());
+    let credential_set_p =
+        schema_value(&mut generator, |g| g.subschema_for::<CredentialSetParams>());
+    let credential_set_r =
+        schema_value(&mut generator, |g| g.subschema_for::<CredentialSetResult>());
+    let credential_clear_p = schema_value(&mut generator, |g| {
+        g.subschema_for::<CredentialClearParams>()
+    });
+    let credential_clear_r = schema_value(&mut generator, |g| {
+        g.subschema_for::<CredentialClearResult>()
+    });
     let workspace_info = schema_value(&mut generator, |g| {
         g.subschema_for::<crate::runs::WorkspaceInfo>()
     });
@@ -113,6 +143,30 @@ pub fn generate_artifacts() -> GeneratedArtifacts {
     methods.insert(
         RUN_SUBSCRIBE_METHOD.to_owned(),
         json!({ "params": run_subscribe_p, "result": run_subscribe_r }),
+    );
+    methods.insert(
+        PROFILE_IMPORT_METHOD.to_owned(),
+        json!({ "params": profile_import_p, "result": profile_import_r }),
+    );
+    methods.insert(
+        PROFILE_LIST_METHOD.to_owned(),
+        json!({ "params": profile_list_p, "result": profile_list_r }),
+    );
+    methods.insert(
+        PROFILE_UPDATE_METHOD.to_owned(),
+        json!({ "params": profile_update_p, "result": profile_update_r }),
+    );
+    methods.insert(
+        PROFILE_DELETE_METHOD.to_owned(),
+        json!({ "params": profile_delete_p, "result": profile_delete_r }),
+    );
+    methods.insert(
+        CREDENTIAL_SET_METHOD.to_owned(),
+        json!({ "params": credential_set_p, "result": credential_set_r }),
+    );
+    methods.insert(
+        CREDENTIAL_CLEAR_METHOD.to_owned(),
+        json!({ "params": credential_clear_p, "result": credential_clear_r }),
     );
     root.insert("methods".to_owned(), Value::Object(methods));
     root.insert(

@@ -5,7 +5,7 @@ use rusqlite::Connection;
 
 use auqaflow_core::StorageError;
 
-const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_V1)];
+const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2), (3, MIGRATION_V3)];
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE workspaces (
@@ -64,6 +64,52 @@ CREATE TABLE events (
     created_at_ms INTEGER NOT NULL,
     PRIMARY KEY(run_id, seq)
 );
+"#;
+
+pub const MIGRATION_V1_SQL: &str = MIGRATION_V1;
+pub const MIGRATION_V2_SQL: &str = MIGRATION_V2;
+
+const MIGRATION_V2: &str = r#"
+CREATE TABLE provider_profiles (
+    id TEXT PRIMARY KEY,
+    protocol TEXT NOT NULL CHECK(protocol IN ('openai-responses','openai-chat','anthropic-messages','gemini-generate-content','mock')),
+    base_url TEXT NOT NULL,
+    model TEXT NOT NULL,
+    timeout_ms INTEGER NOT NULL CHECK(timeout_ms >= 1 AND timeout_ms <= 600000),
+    cap_streaming INTEGER CHECK(cap_streaming IS NULL OR cap_streaming IN (0, 1)),
+    cap_tool_use INTEGER CHECK(cap_tool_use IS NULL OR cap_tool_use IN (0, 1)),
+    cap_parallel_tool_calls INTEGER CHECK(cap_parallel_tool_calls IS NULL OR cap_parallel_tool_calls IN (0, 1)),
+    cap_model_discovery INTEGER CHECK(cap_model_discovery IS NULL OR cap_model_discovery IN (0, 1)),
+    cap_usage INTEGER CHECK(cap_usage IS NULL OR cap_usage IN (0, 1)),
+    credential_ref TEXT,
+    credential_base_url TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    CHECK (
+        (credential_ref IS NULL AND credential_base_url IS NULL)
+        OR (credential_ref IS NOT NULL AND credential_base_url IS NOT NULL)
+    )
+);
+CREATE INDEX idx_provider_profiles_updated ON provider_profiles(updated_at_ms DESC, id ASC);
+"#;
+
+const MIGRATION_V3: &str = r#"
+ALTER TABLE provider_profiles ADD COLUMN revision TEXT NOT NULL DEFAULT '';
+UPDATE provider_profiles SET revision = lower(hex(randomblob(16))) WHERE revision = '';
+
+CREATE TABLE vault_ref_journal (
+    ref_suffix TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending_write','active','cleanup_pending')),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX idx_vault_ref_journal_state ON vault_ref_journal(state);
+
+INSERT INTO vault_ref_journal (ref_suffix, profile_id, state, created_at_ms, updated_at_ms)
+SELECT credential_ref, id, 'active', created_at_ms, updated_at_ms
+FROM provider_profiles
+WHERE credential_ref IS NOT NULL;
 "#;
 
 pub fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {

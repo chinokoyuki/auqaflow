@@ -2,8 +2,29 @@
 // Do not edit by hand.
 
 export const AUQAFLOW_PROTOCOL_MAJOR = 1;
-export const AUQAFLOW_PROTOCOL_MINOR = 1;
+export const AUQAFLOW_PROTOCOL_MINOR = 2;
 export const AUQAFLOW_MAX_FRAME_BYTES = 1048576;
+
+export interface CredentialClearParams {
+  expected_store_identity: string;
+  profile_id: string;
+}
+
+export interface CredentialClearResult {
+  profile: ProfileInfo;
+}
+
+export interface CredentialSetParams {
+  expected_base_url: string;
+  expected_revision: string;
+  expected_store_identity: string;
+  profile_id: string;
+  secret: string;
+}
+
+export interface CredentialSetResult {
+  profile: ProfileInfo;
+}
 
 export interface EventInfo {
   created_at_ms: number;
@@ -42,6 +63,7 @@ export interface InitializeResult {
   limits: ProtocolLimits;
   process_id: number;
   protocol_version: ProtocolVersion;
+  store_identity?: string | null;
 }
 
 export interface MessageInfo {
@@ -51,6 +73,85 @@ export interface MessageInfo {
   role: string;
   run_id?: string | null;
   session_id: string;
+}
+
+export interface ModelCapabilitiesInfo {
+  model_discovery: boolean;
+  parallel_tool_calls: boolean;
+  streaming: boolean;
+  tool_use: boolean;
+  usage: boolean;
+}
+
+export interface ModelCapabilitiesPatch {
+  model_discovery?: boolean | null;
+  parallel_tool_calls?: boolean | null;
+  streaming?: boolean | null;
+  tool_use?: boolean | null;
+  usage?: boolean | null;
+}
+
+export interface ProfileDeleteParams {
+  expected_store_identity: string;
+  id: string;
+}
+
+export interface ProfileDeleteResult {
+  credential_cleanup_pending: boolean;
+  deleted: boolean;
+  id: string;
+  pending_cleanup_count: number;
+}
+
+export interface ProfileImportParams {
+  expected_store_identity: string;
+  json: string;
+  on_duplicate?: string | null;
+}
+
+export interface ProfileImportResult {
+  created: boolean;
+  profile: ProfileInfo;
+  replaced: boolean;
+}
+
+export interface ProfileInfo {
+  adapter_status: string;
+  base_url: string;
+  capabilities: ModelCapabilitiesInfo;
+  created_at_ms: number;
+  credential_cleanup_pending: boolean;
+  credential_configured: boolean;
+  id: string;
+  model: string;
+  protocol: string;
+  revision: string;
+  timeout_ms: number;
+  updated_at_ms: number;
+}
+
+export interface ProfileListParams {
+  expected_store_identity: string;
+  id?: string | null;
+  limit?: number | null;
+}
+
+export interface ProfileListResult {
+  profiles: Array<ProfileInfo>;
+}
+
+export interface ProfileUpdateParams {
+  base_url?: string | null;
+  capabilities?: ModelCapabilitiesPatch | null;
+  expected_store_identity: string;
+  id: string;
+  model?: string | null;
+  protocol?: string | null;
+  timeout_ms?: number | null;
+}
+
+export interface ProfileUpdateResult {
+  profile: ProfileInfo;
 }
 
 export interface ProtocolLimits {
@@ -203,8 +304,14 @@ export interface WorkspaceOpenParams {
 }
 
 export interface AuqaflowMethods {
+  "credential.clear": { params: CredentialClearParams; result: CredentialClearResult };
+  "credential.set": { params: CredentialSetParams; result: CredentialSetResult };
   health: { params: HealthParams; result: HealthResult };
   initialize: { params: InitializeParams; result: InitializeResult };
+  "profile.delete": { params: ProfileDeleteParams; result: ProfileDeleteResult };
+  "profile.import": { params: ProfileImportParams; result: ProfileImportResult };
+  "profile.list": { params: ProfileListParams; result: ProfileListResult };
+  "profile.update": { params: ProfileUpdateParams; result: ProfileUpdateResult };
   "run.cancel": { params: RunCancelParams; result: RunCancelResult };
   "run.get": { params: RunGetParams; result: RunGetResult };
   "run.start": { params: RunStartParams; result: RunStartResult };

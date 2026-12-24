@@ -13,7 +13,7 @@ pub const EVENT_COLS: &str =
     "run_id, seq, event_type, state, message_role, message_content, detail, created_at_ms";
 pub const MESSAGE_COLS: &str = "id, session_id, run_id, role, content, created_at_ms";
 
-fn conv_err(index: usize, message: impl Into<String>) -> rusqlite::Error {
+pub(crate) fn conv_err(index: usize, message: impl Into<String>) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
         index,
         rusqlite::types::Type::Text,
@@ -105,7 +105,9 @@ pub fn message_from_row(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
     })
 }
 
-fn immediate<'c>(conn: &'c mut Connection) -> Result<rusqlite::Transaction<'c>, StorageError> {
+pub(crate) fn immediate<'c>(
+    conn: &'c mut Connection,
+) -> Result<rusqlite::Transaction<'c>, StorageError> {
     conn.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_err)
 }

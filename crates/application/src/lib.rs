@@ -1,5 +1,12 @@
 pub mod fixtures;
+pub mod profiles;
 pub mod runs;
+
+pub use auqaflow_core::BoundProfileCredential;
+pub use profiles::{
+    InMemoryCredentialVault, ProfileDeleteView, ProfileImportView, ProfileService,
+    ProfileUpdatePatch, ProfileView, vault_target_for,
+};
 
 pub use runs::{
     DEFAULT_LONG_POLL_WAIT_MS, DEFAULT_MOCK_STEPS, DEFAULT_PAGE_LIMIT, DEFAULT_STEP_DELAY_MS,

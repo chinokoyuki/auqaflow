@@ -34,9 +34,12 @@ pub enum ServiceError {
     InvalidInput(&'static str),
     NotFound(&'static str),
     IdempotencyConflict,
+    Conflict(&'static str),
     InvalidCursor { cursor: u64, tail: u64 },
     StoreLocked,
     ShuttingDown,
+    VaultUnavailable,
+    StoreIdentityMismatch,
     Unavailable,
 }
 
@@ -48,11 +51,16 @@ impl std::fmt::Display for ServiceError {
             Self::IdempotencyConflict => {
                 f.write_str("request_key is already used with different parameters")
             }
+            Self::Conflict(message) => f.write_str(message),
             Self::InvalidCursor { cursor, tail } => {
                 write!(f, "cursor {cursor} is ahead of run tail {tail}")
             }
             Self::StoreLocked => f.write_str("store is already owned by another live daemon"),
             Self::ShuttingDown => f.write_str("daemon is shutting down and not accepting new runs"),
+            Self::VaultUnavailable => f.write_str("credential vault operation failed"),
+            Self::StoreIdentityMismatch => {
+                f.write_str("daemon store identity does not match the requested data directory")
+            }
             Self::Unavailable => f.write_str("service is temporarily unavailable"),
         }
     }
@@ -67,6 +75,12 @@ impl From<StorageError> for ServiceError {
             StorageError::IdempotencyConflict => Self::IdempotencyConflict,
             StorageError::InvalidCursor { cursor, tail } => Self::InvalidCursor { cursor, tail },
             StorageError::StoreLocked => Self::StoreLocked,
+            StorageError::ProfileConflict => {
+                Self::Conflict("profile id already exists; choose --replace or update")
+            }
+            StorageError::ProfileEndpointChanged | StorageError::ProfileRevisionChanged => {
+                Self::Conflict("profile endpoint or revision changed; reload profile and retry")
+            }
             StorageError::Busy | StorageError::WriterUnavailable | StorageError::Backend(_) => {
                 Self::Unavailable
             }

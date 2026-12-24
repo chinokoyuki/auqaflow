@@ -3,16 +3,21 @@ use std::time::Duration;
 
 use auqaflow_platform::{
     canonical_store_dir, current_logon_session, default_data_dir, open_pipe_client, pipe_name,
-    verify_pipe_server_peer,
+    store_identity, verify_pipe_server_peer,
 };
 use auqaflow_protocol::{
+    CAP_CREDENTIAL, CAP_PROFILE, CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD,
+    CredentialClearParams, CredentialClearResult, CredentialSetParams, CredentialSetResult,
     HealthResult, INITIALIZE_METHOD, InitializeParams, InitializeResult, MAX_FRAME_BYTES,
-    PROTOCOL_VERSION_1_1, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_START_METHOD,
-    RUN_SUBSCRIBE_METHOD, RunCancelParams, RunCancelResult, RunGetParams, RunGetResult,
-    RunStartParams, RunStartResult, RunSubscribeParams, RunSubscribeResult, SESSION_CREATE_METHOD,
-    SESSION_GET_METHOD, SESSION_LIST_METHOD, SessionCreateParams, SessionGetParams,
-    SessionGetResult, SessionInfo, SessionListParams, SessionListResult, WORKSPACE_OPEN_METHOD,
-    WorkspaceInfo, WorkspaceOpenParams,
+    PROFILE_DELETE_METHOD, PROFILE_IMPORT_METHOD, PROFILE_LIST_METHOD, PROFILE_UPDATE_METHOD,
+    PROTOCOL_VERSION_1_2, ProfileDeleteParams, ProfileDeleteResult, ProfileImportParams,
+    ProfileImportResult, ProfileListParams, ProfileListResult, ProfileUpdateParams,
+    ProfileUpdateResult, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_START_METHOD, RUN_SUBSCRIBE_METHOD,
+    RunCancelParams, RunCancelResult, RunGetParams, RunGetResult, RunStartParams, RunStartResult,
+    RunSubscribeParams, RunSubscribeResult, SESSION_CREATE_METHOD, SESSION_GET_METHOD,
+    SESSION_LIST_METHOD, SessionCreateParams, SessionGetParams, SessionGetResult, SessionInfo,
+    SessionListParams, SessionListResult, WORKSPACE_OPEN_METHOD, WorkspaceInfo,
+    WorkspaceOpenParams,
 };
 use serde_json::json;
 
@@ -28,6 +33,7 @@ pub struct ClientOptions {
     pub incomplete_frame_timeout_ms: u64,
     pub max_spawn_attempts: u32,
     pub data_dir: Option<PathBuf>,
+    pub excluded_env_vars: Vec<String>,
 }
 
 impl Default for ClientOptions {
@@ -41,6 +47,7 @@ impl Default for ClientOptions {
             incomplete_frame_timeout_ms: 5_000,
             max_spawn_attempts: 4,
             data_dir: None,
+            excluded_env_vars: Vec::new(),
         }
     }
 }
@@ -58,6 +65,7 @@ pub struct DaemonClient {
     pub initialize: InitializeResult,
     pub server_pid: u32,
     pub pipe_name: String,
+    expected_store_identity: String,
 }
 
 impl DaemonClient {
@@ -67,6 +75,20 @@ impl DaemonClient {
 
     pub async fn connect_existing(options: &ClientOptions) -> Result<Self, ClientError> {
         connect(options, false).await
+    }
+
+    pub fn expected_store_identity(&self) -> &str {
+        &self.expected_store_identity
+    }
+
+    pub fn server_store_identity(&self) -> Option<&str> {
+        self.initialize.store_identity.as_deref()
+    }
+
+    pub fn store_identity_verified(&self) -> bool {
+        self.initialize.protocol_version.minor >= 2
+            && self.initialize.store_identity.as_deref()
+                == Some(self.expected_store_identity.as_str())
     }
 
     pub async fn health(&mut self) -> Result<HealthResult, ClientError> {
@@ -172,6 +194,104 @@ impl DaemonClient {
             )
             .await
     }
+
+    pub async fn profile_import(
+        &mut self,
+        params: ProfileImportParams,
+    ) -> Result<ProfileImportResult, ClientError> {
+        self.verify_store_channel(CAP_PROFILE)?;
+        self.connection
+            .call(
+                PROFILE_IMPORT_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn profile_list(
+        &mut self,
+        params: ProfileListParams,
+    ) -> Result<ProfileListResult, ClientError> {
+        self.verify_store_channel(CAP_PROFILE)?;
+        self.connection
+            .call(
+                PROFILE_LIST_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn profile_update(
+        &mut self,
+        params: ProfileUpdateParams,
+    ) -> Result<ProfileUpdateResult, ClientError> {
+        self.verify_store_channel(CAP_PROFILE)?;
+        self.connection
+            .call(
+                PROFILE_UPDATE_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn profile_delete(
+        &mut self,
+        params: ProfileDeleteParams,
+    ) -> Result<ProfileDeleteResult, ClientError> {
+        self.verify_store_channel(CAP_PROFILE)?;
+        self.connection
+            .call(
+                PROFILE_DELETE_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn credential_set(
+        &mut self,
+        params: CredentialSetParams,
+    ) -> Result<CredentialSetResult, ClientError> {
+        self.verify_store_channel(CAP_CREDENTIAL)?;
+        self.connection
+            .call(
+                CREDENTIAL_SET_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn credential_clear(
+        &mut self,
+        params: CredentialClearParams,
+    ) -> Result<CredentialClearResult, ClientError> {
+        self.verify_store_channel(CAP_CREDENTIAL)?;
+        self.connection
+            .call(
+                CREDENTIAL_CLEAR_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    fn verify_store_channel(&self, required_capability: &str) -> Result<(), ClientError> {
+        if !self.store_identity_verified() {
+            return Err(ClientError::StoreIdentityMismatch {
+                expected: self.expected_store_identity.clone(),
+                actual: self.initialize.store_identity.clone(),
+            });
+        }
+        if !self
+            .initialize
+            .capabilities
+            .iter()
+            .any(|cap| cap == required_capability)
+        {
+            return Err(ClientError::InvalidConfiguration(format!(
+                "daemon did not negotiate capability {required_capability} on protocol 1.2"
+            )));
+        }
+        Ok(())
+    }
 }
 
 async fn connect(options: &ClientOptions, allow_spawn: bool) -> Result<DaemonClient, ClientError> {
@@ -212,6 +332,12 @@ async fn connect(options: &ClientOptions, allow_spawn: bool) -> Result<DaemonCli
         let logon = tokio::task::spawn_blocking(current_logon_session)
             .await
             .map_err(|error| ClientError::Io(std::io::Error::other(error.to_string())))??;
+        let expected_store_identity = {
+            let dir_for_key = canonical_data_dir.clone();
+            tokio::task::spawn_blocking(move || store_identity(&dir_for_key))
+                .await
+                .map_err(|error| ClientError::Io(std::io::Error::other(error.to_string())))??
+        };
         let pipe = pipe_name(&options.endpoint, logon.luid, &canonical_data_dir);
         connect_loop(
             options,
@@ -220,6 +346,7 @@ async fn connect(options: &ClientOptions, allow_spawn: bool) -> Result<DaemonCli
             &canonical_daemon,
             logon.luid,
             &canonical_data_dir,
+            &expected_store_identity,
         )
         .await
     };
@@ -243,6 +370,7 @@ async fn connect_loop(
     canonical_daemon: &Path,
     expected_luid: u64,
     canonical_data_dir: &Path,
+    expected_store_identity: &str,
 ) -> Result<DaemonClient, ClientError> {
     let mut spawn_attempts = 0u32;
 
@@ -258,7 +386,7 @@ async fn connect_loop(
                         let mut connection =
                             RpcConnection::new(stream, MAX_FRAME_BYTES, handshake_timeout);
                         let params = InitializeParams {
-                            protocol_version: PROTOCOL_VERSION_1_1,
+                            protocol_version: PROTOCOL_VERSION_1_2,
                             client_name: format!("auqaflow-client-{}", env!("CARGO_PKG_VERSION")),
                             capabilities: None,
                         };
@@ -274,6 +402,7 @@ async fn connect_loop(
                                     initialize: init,
                                     server_pid,
                                     pipe_name: pipe.to_owned(),
+                                    expected_store_identity: expected_store_identity.to_owned(),
                                 });
                             }
                             Err(ClientError::Rpc(error)) => {
@@ -326,10 +455,15 @@ async fn spawn_daemon(
         canonical_data_dir.to_string_lossy().into_owned(),
     ];
     let daemon_path = canonical_daemon.to_path_buf();
+    let excluded_env_vars = options.excluded_env_vars.clone();
     tokio::task::spawn_blocking(move || {
-        auqaflow_platform::spawn_detached_process(&daemon_path, &args)
-            .map(|_pid| ())
-            .map_err(ClientError::Io)
+        auqaflow_platform::spawn_detached_process_scoped_env(
+            &daemon_path,
+            &args,
+            &excluded_env_vars,
+        )
+        .map(|_pid| ())
+        .map_err(ClientError::Io)
     })
     .await
     .map_err(|error| ClientError::Io(std::io::Error::other(error.to_string())))?

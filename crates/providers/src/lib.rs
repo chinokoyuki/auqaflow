@@ -1,3 +1,7 @@
+mod registry;
+
+pub use registry::{ProviderAdapterFactory, ProviderRegistry, ProviderRegistryError};
+
 use std::sync::{Mutex, MutexGuard};
 
 use auqaflow_core::{
