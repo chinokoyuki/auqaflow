@@ -608,6 +608,8 @@ impl<S: RunStore + 'static> ProfileService<S> {
             || profile.base_url != snapshot.base_url()
             || profile.model != snapshot.model()
             || profile.protocol != snapshot.protocol()
+            || profile.timeout_ms != snapshot.timeout_ms()
+            || profile.resolved_capabilities() != snapshot.capabilities()
         {
             return Err(ServiceError::Conflict(
                 "profile snapshot revision no longer matches stored profile",

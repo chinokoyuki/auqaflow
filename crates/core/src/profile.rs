@@ -52,7 +52,7 @@ impl ProtocolFamily {
     }
 
     pub const fn adapter_implemented(self) -> bool {
-        matches!(self, Self::Mock)
+        matches!(self, Self::Mock | Self::OpenAiResponses)
     }
 
     pub const fn default_capabilities(self) -> ModelCapabilities {
@@ -74,11 +74,11 @@ impl ProtocolFamily {
                 }
             }
             Self::Mock => ModelCapabilities {
-                streaming: false,
+                streaming: true,
                 tool_use: false,
                 parallel_tool_calls: false,
                 model_discovery: false,
-                usage: false,
+                usage: true,
             },
         }
     }
@@ -142,7 +142,7 @@ impl ModelCapabilityOverrides {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModelCapabilities {
     pub streaming: bool,
     pub tool_use: bool,

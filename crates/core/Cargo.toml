@@ -6,4 +6,5 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+tokio = { workspace = true }
 url = { workspace = true }

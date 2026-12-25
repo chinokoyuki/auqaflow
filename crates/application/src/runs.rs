@@ -922,8 +922,12 @@ fn sanitized_provider_reason(error: &ProviderError) -> &'static str {
     match error {
         ProviderError::InvalidRequest(_) => "provider_invalid_request",
         ProviderError::Authentication(_) => "provider_authentication_failed",
+        ProviderError::PermissionDenied => "provider_permission_denied",
         ProviderError::RateLimited => "provider_rate_limited",
+        ProviderError::Timeout => "provider_timeout",
         ProviderError::Unavailable(_) => "provider_unavailable",
+        ProviderError::InvalidResponse(_) => "provider_invalid_response",
+        ProviderError::UnsupportedCapability(_) => "provider_unsupported_capability",
     }
 }
 

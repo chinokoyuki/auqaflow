@@ -2,15 +2,20 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use auqaflow_core::{BoundProfileCredential, ProtocolFamily, Provider};
+use auqaflow_core::{BoundProfileCredential, ModelCapabilities, ProtocolFamily, Provider};
 
 use crate::MockProvider;
+use crate::openai_responses::OpenAiResponsesAdapterFactory;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderRegistryError {
     DuplicateRegistration(&'static str),
     ProtocolNotRegistered(&'static str),
     AdapterNotImplemented(&'static str),
+    UnsupportedCapability(&'static str),
+    MissingCredential,
+    InvalidCredential,
+    HttpClientUnavailable,
     InvalidSnapshot(&'static str),
 }
 
@@ -27,6 +32,21 @@ impl fmt::Display for ProviderRegistryError {
                     "provider adapter is not implemented yet for protocol: {p}"
                 )
             }
+            Self::UnsupportedCapability(capability) => {
+                write!(
+                    f,
+                    "provider adapter does not support capability: {capability}"
+                )
+            }
+            Self::MissingCredential => {
+                f.write_str("provider credential is required for this adapter")
+            }
+            Self::InvalidCredential => {
+                f.write_str("provider credential cannot be used as an authorization header")
+            }
+            Self::HttpClientUnavailable => {
+                f.write_str("provider HTTP client initialization failed")
+            }
             Self::InvalidSnapshot(msg) => write!(f, "invalid validated profile snapshot: {msg}"),
         }
     }
@@ -37,10 +57,23 @@ impl std::error::Error for ProviderRegistryError {}
 pub trait ProviderAdapterFactory: Send + Sync {
     fn protocol(&self) -> ProtocolFamily;
     fn is_implemented(&self) -> bool;
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities::default()
+    }
     fn build(
         &self,
         binding: &BoundProfileCredential,
     ) -> Result<Arc<dyn Provider>, ProviderRegistryError>;
+}
+
+pub const fn mock_adapter_capabilities() -> ModelCapabilities {
+    ModelCapabilities {
+        streaming: true,
+        tool_use: false,
+        parallel_tool_calls: false,
+        model_discovery: false,
+        usage: true,
+    }
 }
 
 struct MockAdapterFactory;
@@ -54,6 +87,10 @@ impl ProviderAdapterFactory for MockAdapterFactory {
         true
     }
 
+    fn capabilities(&self) -> ModelCapabilities {
+        mock_adapter_capabilities()
+    }
+
     fn build(
         &self,
         binding: &BoundProfileCredential,
@@ -63,7 +100,12 @@ impl ProviderAdapterFactory for MockAdapterFactory {
                 "model must be non-empty",
             ));
         }
-        Ok(Arc::new(MockProvider::new()))
+        let capabilities = binding.snapshot().capabilities();
+        Ok(Arc::new(
+            MockProvider::new()
+                .with_streaming_enabled(capabilities.streaming)
+                .with_usage_enabled(capabilities.usage),
+        ))
     }
 }
 
@@ -111,10 +153,10 @@ impl ProviderRegistry {
     pub fn builtin() -> Self {
         let mut registry = Self::new();
         for protocol in ProtocolFamily::ALL {
-            let factory: Arc<dyn ProviderAdapterFactory> = if protocol.adapter_implemented() {
-                Arc::new(MockAdapterFactory)
-            } else {
-                Arc::new(PendingAdapterFactory { protocol })
+            let factory: Arc<dyn ProviderAdapterFactory> = match protocol {
+                ProtocolFamily::Mock => Arc::new(MockAdapterFactory),
+                ProtocolFamily::OpenAiResponses => Arc::new(OpenAiResponsesAdapterFactory::new()),
+                _ => Arc::new(PendingAdapterFactory { protocol }),
             };
             registry
                 .register(factory)
@@ -143,6 +185,49 @@ impl ProviderRegistry {
             .is_some_and(|factory| factory.is_implemented())
     }
 
+    pub fn adapter_capabilities(
+        &self,
+        protocol: ProtocolFamily,
+    ) -> Result<ModelCapabilities, ProviderRegistryError> {
+        let factory =
+            self.factories
+                .get(&protocol)
+                .ok_or(ProviderRegistryError::ProtocolNotRegistered(
+                    protocol.as_str(),
+                ))?;
+        if !factory.is_implemented() {
+            return Err(ProviderRegistryError::AdapterNotImplemented(
+                protocol.as_str(),
+            ));
+        }
+        Ok(factory.capabilities())
+    }
+
+    pub fn require_capabilities(
+        &self,
+        protocol: ProtocolFamily,
+        required: ModelCapabilities,
+    ) -> Result<(), ProviderRegistryError> {
+        let supported = self.adapter_capabilities(protocol)?;
+        let unsupported = if required.streaming && !supported.streaming {
+            Some("streaming")
+        } else if required.tool_use && !supported.tool_use {
+            Some("tool_use")
+        } else if required.parallel_tool_calls && !supported.parallel_tool_calls {
+            Some("parallel_tool_calls")
+        } else if required.model_discovery && !supported.model_discovery {
+            Some("model_discovery")
+        } else if required.usage && !supported.usage {
+            Some("usage")
+        } else {
+            None
+        };
+        match unsupported {
+            Some(capability) => Err(ProviderRegistryError::UnsupportedCapability(capability)),
+            None => Ok(()),
+        }
+    }
+
     pub fn build_for_binding(
         &self,
         binding: &BoundProfileCredential,
@@ -167,7 +252,9 @@ impl ProviderRegistry {
 mod tests {
     use std::sync::Mutex;
 
-    use auqaflow_core::{Credential, ModelCapabilityOverrides, NewProfile, normalize_base_url};
+    use auqaflow_core::{
+        Credential, ModelCapabilityOverrides, ModelRequest, NewProfile, normalize_base_url,
+    };
 
     use super::*;
 
@@ -199,6 +286,10 @@ mod tests {
 
         fn is_implemented(&self) -> bool {
             true
+        }
+
+        fn capabilities(&self) -> ModelCapabilities {
+            mock_adapter_capabilities()
         }
 
         fn build(
@@ -247,7 +338,7 @@ mod tests {
         let provider = registry2.build_for_binding(&binding).unwrap();
         let response = provider
             .complete(
-                &auqaflow_core::ModelRequest {
+                &ModelRequest {
                     model: "manual-model".to_owned(),
                     messages: vec![auqaflow_core::Message::user("hello")],
                     max_output_tokens: None,
@@ -271,7 +362,6 @@ mod tests {
     fn unimplemented_adapters_never_fall_back_or_echo_secret() {
         let registry = ProviderRegistry::builtin();
         for family in [
-            ProtocolFamily::OpenAiResponses,
             ProtocolFamily::OpenAiChat,
             ProtocolFamily::AnthropicMessages,
             ProtocolFamily::GeminiGenerateContent,
@@ -291,6 +381,67 @@ mod tests {
             ));
             assert!(!format!("{err} {err:?}").contains("sk-synthetic-registry-canary-7788"));
         }
+    }
+
+    #[test]
+    fn registry_distinguishes_implemented_pending_and_unsupported_capabilities() {
+        let registry = ProviderRegistry::builtin();
+        assert!(crate::openai_responses::responses_adapter_capabilities().streaming);
+        for family in [ProtocolFamily::Mock, ProtocolFamily::OpenAiResponses] {
+            assert!(registry.is_implemented(family));
+            assert!(registry.adapter_capabilities(family).unwrap().streaming);
+            assert_eq!(
+                registry.require_capabilities(
+                    family,
+                    ModelCapabilities {
+                        tool_use: true,
+                        ..ModelCapabilities::default()
+                    },
+                ),
+                Err(ProviderRegistryError::UnsupportedCapability("tool_use"))
+            );
+        }
+        assert_eq!(
+            registry.require_capabilities(
+                ProtocolFamily::OpenAiResponses,
+                ModelCapabilities {
+                    model_discovery: true,
+                    ..ModelCapabilities::default()
+                },
+            ),
+            Err(ProviderRegistryError::UnsupportedCapability(
+                "model_discovery"
+            ))
+        );
+        assert_eq!(
+            registry.require_capabilities(
+                ProtocolFamily::OpenAiChat,
+                ModelCapabilities {
+                    streaming: true,
+                    ..ModelCapabilities::default()
+                },
+            ),
+            Err(ProviderRegistryError::AdapterNotImplemented("openai-chat"))
+        );
+
+        let missing = registry
+            .build_for_binding(&BoundProfileCredential::new(
+                snapshot_for(ProtocolFamily::OpenAiResponses),
+                None,
+            ))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(missing, ProviderRegistryError::MissingCredential);
+        let canary = "sk-bad\nheader-canary-9911";
+        let invalid = registry
+            .build_for_binding(&BoundProfileCredential::new(
+                snapshot_for(ProtocolFamily::OpenAiResponses),
+                Some(Credential::new(canary)),
+            ))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(invalid, ProviderRegistryError::InvalidCredential);
+        assert!(!format!("{invalid} {invalid:?}").contains(canary));
     }
 
     #[test]

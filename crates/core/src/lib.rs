@@ -16,7 +16,10 @@ pub use profile::{
     ValidatedProfileSnapshot, VaultJournalEntry, VaultRefState, normalize_base_url, validate_model,
     validate_profile_id, validate_secret_shape, validate_timeout_ms,
 };
-pub use provider::{Provider, ProviderError};
+pub use provider::{
+    CancellationToken, DEFAULT_STREAM_BUFFER_CAPACITY, Provider, ProviderError, ProviderStream,
+    StreamCompletion, StreamDelta, StreamDeltaSender, StreamEvent,
+};
 pub use session_run::{
     CreateRunParams, DomainError, DurableEvent, EventPage, MAX_ID_BYTES, MAX_PROMPT_BYTES,
     MAX_REQUEST_KEY_BYTES, MAX_TITLE_BYTES, Run, RunEventKind, RunId, RunState, Session, SessionId,

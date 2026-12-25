@@ -62,6 +62,8 @@ pub struct ModelRequest {
 pub enum FinishReason {
     Stop,
     MaxTokens,
+    Incomplete,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
