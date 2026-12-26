@@ -1,16 +1,22 @@
 use auqaflow_application::{
-    ProfileService, ProfileUpdatePatch, ProfileView, RunService, ServiceError,
-    StartProfileStreamInput, StartRunInput,
+    ConversationPreviewInput, ConversationTurnInput, HistoryConsentInput, ProfileService,
+    ProfileUpdatePatch, ProfileView, RunService, ServiceError, StartProfileStreamInput,
+    StartRunInput,
 };
 use auqaflow_core::{
     ModelCapabilityOverrides, ProfileDuplicateMode, ProtocolFamily, Run, RunId, Session, SessionId,
     StoredMessage, Workspace, WorkspaceId,
 };
 use auqaflow_protocol::{
-    CAP_CREDENTIAL, CAP_PROFILE, CAP_RUN_STREAM, CONFLICT, CREDENTIAL_CLEAR_METHOD,
-    CREDENTIAL_SET_METHOD, CredentialClearParams, CredentialClearResult, CredentialSetParams,
-    CredentialSetResult, INTERNAL_ERROR, INVALID_CURSOR, INVALID_PARAMS, METHOD_NOT_FOUND,
-    MessageInfo, ModelCapabilitiesInfo, ModelCapabilitiesPatch, NOT_FOUND, NOT_INITIALIZED,
+    CAP_CHAT, CAP_CREDENTIAL, CAP_PROFILE, CAP_RUN_STREAM, CHAT_CONTEXT_PREVIEW_METHOD,
+    CHAT_HISTORY_METHOD, CHAT_TURN_LOOKUP_METHOD, CHAT_TURN_START_METHOD, CONFLICT,
+    CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD, ChatContextInfo, ChatContextPreviewParams,
+    ChatContextPreviewResult, ChatHistoryParams, ChatHistoryResult, ChatTurnLookupParams,
+    ChatTurnLookupResult, ChatTurnReplayInfo, ChatTurnStartParams, ChatTurnStartResult,
+    ChatTurnSummaryInfo, CredentialClearParams, CredentialClearResult, CredentialSetParams,
+    CredentialSetResult, HISTORY_CONSENT_REQUIRED, HistoryConsentParams, INTERNAL_ERROR,
+    INVALID_CURSOR, INVALID_PARAMS, METHOD_NOT_FOUND, MessageInfo, ModelCapabilitiesInfo,
+    ModelCapabilitiesPatch, NOT_FOUND, NOT_INITIALIZED, OmittedReasonCountInfo, OmittedTurnInfo,
     PROFILE_DELETE_METHOD, PROFILE_IMPORT_METHOD, PROFILE_LIST_METHOD, PROFILE_UPDATE_METHOD,
     ProfileDeleteParams, ProfileDeleteResult, ProfileImportParams, ProfileImportResult,
     ProfileInfo, ProfileListParams, ProfileListResult, ProfileUpdateParams, ProfileUpdateResult,
@@ -120,6 +126,33 @@ pub async fn dispatch_service_request(
             ),
         );
     }
+    let is_chat_method = matches!(
+        request.method.as_str(),
+        CHAT_CONTEXT_PREVIEW_METHOD
+            | CHAT_TURN_START_METHOD
+            | CHAT_HISTORY_METHOD
+            | CHAT_TURN_LOOKUP_METHOD
+    );
+    if is_chat_method && !session.supports_v14_methods() {
+        return RpcResponse::failure(
+            id,
+            RpcErrorObject::new(
+                METHOD_NOT_FOUND,
+                "method requires negotiated protocol 1.4",
+                None,
+            ),
+        );
+    }
+    if is_chat_method && !session.supports_capability(CAP_CHAT) {
+        return RpcResponse::failure(
+            id,
+            RpcErrorObject::new(
+                METHOD_NOT_FOUND,
+                "chat capability was not negotiated on this connection",
+                None,
+            ),
+        );
+    }
 
     let result: Result<Value, ServiceError> = match request.method.as_str() {
         WORKSPACE_OPEN_METHOD => {
@@ -213,6 +246,143 @@ pub async fn dispatch_service_request(
                     run: run_info(&run),
                     created,
                     expected_profile_revision,
+                })
+            })
+            .await
+        }
+        CHAT_CONTEXT_PREVIEW_METHOD => {
+            run_typed::<ChatContextPreviewParams, _, _>(request, |p| async move {
+                check_store_identity(&p.expected_store_identity, server_store_identity)?;
+                let session_id = parse_session_id(&p.session_id)?;
+                let out = service
+                    .preview_conversation_turn(ConversationPreviewInput {
+                        session_id,
+                        prompt: p.prompt,
+                        profile_id: p.profile_id,
+                        expected_base_url: p.expected_base_url,
+                        expected_profile_revision: p.expected_profile_revision,
+                        expected_store_identity: p.expected_store_identity,
+                        max_context_bytes: p.max_context_bytes,
+                        max_context_turns: p.max_context_turns,
+                        max_estimated_tokens: p.max_estimated_tokens,
+                    })
+                    .await?;
+                let context = chat_context_info(&out.context);
+                to_json_value(ChatContextPreviewResult {
+                    model: out.model,
+                    protocol: out.protocol,
+                    base_url: out.base_url,
+                    profile_id: out.profile_id,
+                    profile_revision: out.profile_revision,
+                    context,
+                    destination_changed: out.destination_changed,
+                    requires_consent: out.requires_consent,
+                    prior_destinations: out
+                        .prior_destinations
+                        .iter()
+                        .map(selection_info_for)
+                        .collect(),
+                })
+            })
+            .await
+        }
+        CHAT_TURN_START_METHOD => {
+            run_typed::<ChatTurnStartParams, _, _>(request, |p| async move {
+                check_store_identity(&p.expected_store_identity, server_store_identity)?;
+                let session_id = parse_session_id(&p.session_id)?;
+                let expected_profile_revision = p.expected_profile_revision.clone();
+                let out = service
+                    .start_conversation_turn(ConversationTurnInput {
+                        session_id,
+                        request_key: p.request_key,
+                        prompt: p.prompt,
+                        profile_id: p.profile_id,
+                        expected_base_url: p.expected_base_url,
+                        expected_profile_revision: p.expected_profile_revision,
+                        expected_store_identity: p.expected_store_identity,
+                        max_output_tokens: p.max_output_tokens,
+                        max_context_bytes: p.max_context_bytes,
+                        max_context_turns: p.max_context_turns,
+                        max_estimated_tokens: p.max_estimated_tokens,
+                        expected_context_hash: p.expected_context_hash,
+                        expected_history_watermark: p.expected_history_watermark,
+                        history_consent: p.history_consent.map(consent_input),
+                    })
+                    .await?;
+                to_json_value(ChatTurnStartResult {
+                    run: run_info(&out.run),
+                    created: out.created,
+                    context: chat_context_info(&out.context.meta),
+                    expected_profile_revision,
+                })
+            })
+            .await
+        }
+        CHAT_TURN_LOOKUP_METHOD => {
+            run_typed::<ChatTurnLookupParams, _, _>(request, |p| async move {
+                check_store_identity(&p.expected_store_identity, server_store_identity)?;
+                let session_id = parse_session_id(&p.session_id)?;
+                let turn = service
+                    .lookup_conversation_turn(
+                        session_id,
+                        &p.request_key,
+                        &p.expected_store_identity,
+                    )
+                    .await?
+                    .map(|found| ChatTurnReplayInfo {
+                        run: run_info(&found.run),
+                        context: chat_context_info(&found.context.meta),
+                        profile_id: found.profile_id,
+                        expected_base_url: found.expected_base_url,
+                        expected_profile_revision: found.expected_profile_revision,
+                        max_output_tokens: found.max_output_tokens,
+                        max_context_bytes: found.budget.max_bytes,
+                        max_context_turns: found.budget.max_turns,
+                        max_estimated_tokens: found.budget.max_estimated_tokens,
+                    });
+                to_json_value(ChatTurnLookupResult { turn })
+            })
+            .await
+        }
+        CHAT_HISTORY_METHOD => {
+            run_typed::<ChatHistoryParams, _, _>(request, |p| async move {
+                check_store_identity(&p.expected_store_identity, server_store_identity)?;
+                let session_id = parse_session_id(&p.session_id)?;
+                let page = service
+                    .get_chat_history(session_id, p.offset, p.limit)
+                    .await?;
+                let turns = page
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let message_status = item.message_status.map_or_else(
+                            || legacy_message_status(&item.run),
+                            |s| s.as_str().to_owned(),
+                        );
+                        ChatTurnSummaryInfo {
+                            run_id: item.run.id.as_str().to_owned(),
+                            state: state_wire(item.run.state),
+                            message_status,
+                            finish_reason: item.run.finish_reason.clone(),
+                            stop_reason: item.run.stop_reason.clone(),
+                            usage: token_usage_info(&item.run),
+                            selection: item.run.selection_info(),
+                            output_bytes: if item.run.selection.is_some() {
+                                Some(item.run.output_bytes)
+                            } else {
+                                None
+                            },
+                            last_event_seq: item.run.last_event_seq,
+                            prompt_preview: prompt_preview(&item.run.prompt),
+                            context: item.context.as_ref().map(|c| chat_context_info(&c.meta)),
+                        }
+                    })
+                    .collect();
+                to_json_value(ChatHistoryResult {
+                    session_id: page.session.id.as_str().to_owned(),
+                    turns,
+                    next_offset: page.next_offset,
+                    has_more: page.has_more,
                 })
             })
             .await
@@ -504,6 +674,39 @@ fn service_error(error: ServiceError) -> RpcErrorObject {
         ServiceError::StoreLocked | ServiceError::Unavailable => {
             RpcErrorObject::new(INTERNAL_ERROR, "internal storage error", None)
         }
+        ServiceError::HistoryConsentRequired { details } => {
+            let auqaflow_application::HistoryConsentDetails {
+                context_hash,
+                history_watermark,
+                session_id,
+                target_profile_id,
+                target_profile_revision,
+                target_protocol,
+                target_base_url,
+                target_model,
+                store_identity,
+                prior_destinations,
+            } = *details;
+            let prior: Vec<RunSelectionInfo> =
+                prior_destinations.iter().map(selection_info_for).collect();
+            RpcErrorObject::new(
+                HISTORY_CONSENT_REQUIRED,
+                "explicit history consent required for the selected destination",
+                Some(json!({
+                    "reason": "destination_consent_required",
+                    "context_hash": context_hash,
+                    "history_watermark": history_watermark,
+                    "session_id": session_id,
+                    "target_profile_id": target_profile_id,
+                    "target_profile_revision": target_profile_revision,
+                    "target_protocol": target_protocol,
+                    "target_base_url": target_base_url,
+                    "target_model": target_model,
+                    "store_identity": store_identity,
+                    "prior_destinations": prior,
+                })),
+            )
+        }
     }
 }
 
@@ -544,6 +747,83 @@ where
 
 fn to_json_value<T: serde::Serialize>(value: T) -> Result<Value, ServiceError> {
     serde_json::to_value(value).map_err(|_| ServiceError::Unavailable)
+}
+
+fn consent_input(c: HistoryConsentParams) -> HistoryConsentInput {
+    HistoryConsentInput {
+        confirm_share: c.confirm_share,
+        context_hash: c.context_hash,
+        history_watermark: c.history_watermark,
+        session_id: c.session_id,
+        target_profile_id: c.target_profile_id,
+        target_profile_revision: c.target_profile_revision,
+        target_protocol: c.target_protocol,
+        target_base_url: c.target_base_url,
+        target_model: c.target_model,
+        store_identity: c.store_identity,
+    }
+}
+
+fn selection_info_for(s: &auqaflow_core::RunSelection) -> RunSelectionInfo {
+    RunSelectionInfo {
+        profile_id: s.profile_id.clone(),
+        protocol: s.protocol.clone(),
+        model: s.model.clone(),
+        base_url: s.base_url.clone(),
+    }
+}
+
+fn chat_context_info(meta: &auqaflow_core::TurnContextMeta) -> ChatContextInfo {
+    ChatContextInfo {
+        policy_version: meta.policy_version.clone(),
+        history_watermark: meta.history_watermark.clone(),
+        context_hash: meta.context_hash.clone(),
+        max_bytes: meta.max_bytes,
+        max_turns: meta.max_turns,
+        max_estimated_tokens: meta.max_estimated_tokens,
+        history_bytes: meta.history_bytes,
+        estimated_tokens: meta.estimated_tokens,
+        total_input_bytes: meta.total_input_bytes,
+        session_total_runs: meta.session_total_runs,
+        scanned_runs: meta.scanned_runs,
+        included_run_ids: meta.included_run_ids.clone(),
+        included_message_ids: meta.included_message_ids.clone(),
+        omitted_by_reason: meta
+            .omitted_by_reason
+            .iter()
+            .map(|c| OmittedReasonCountInfo {
+                reason: c.reason.clone(),
+                count: c.count,
+            })
+            .collect(),
+        omitted_sample: meta
+            .omitted_sample
+            .iter()
+            .map(|o| OmittedTurnInfo {
+                run_id: o.run_id.clone(),
+                reason: o.reason.clone(),
+            })
+            .collect(),
+        omitted_total: meta.omitted_total,
+    }
+}
+
+fn prompt_preview(prompt: &str) -> String {
+    let mut end = prompt.len().min(256);
+    while end > 0 && !prompt.is_char_boundary(end) {
+        end -= 1;
+    }
+    prompt[..end].to_owned()
+}
+
+fn legacy_message_status(run: &Run) -> String {
+    if !run.state.is_terminal() {
+        "in_progress".to_owned()
+    } else if run.state == auqaflow_core::RunState::Succeeded {
+        "complete".to_owned()
+    } else {
+        "partial".to_owned()
+    }
 }
 
 fn parse_workspace_id(raw: &str) -> Result<WorkspaceId, ServiceError> {

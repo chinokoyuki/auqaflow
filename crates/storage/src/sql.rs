@@ -349,6 +349,15 @@ pub fn start_stream_run_sql(
     params_in: &CreateStreamRunParams,
 ) -> Result<StartRunRecord, StorageError> {
     let tx = immediate(conn)?;
+    let record = start_stream_run_tx(&tx, params_in)?;
+    tx.commit().map_err(db_err)?;
+    Ok(record)
+}
+
+pub(crate) fn start_stream_run_tx(
+    tx: &Transaction<'_>,
+    params_in: &CreateStreamRunParams,
+) -> Result<StartRunRecord, StorageError> {
     let session_exists: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
@@ -435,8 +444,7 @@ pub fn start_stream_run_sql(
     )
     .map_err(db_err)?;
 
-    let created_run = fetch_run(&tx, params_in.run_id.as_str())?;
-    tx.commit().map_err(db_err)?;
+    let created_run = fetch_run(tx, params_in.run_id.as_str())?;
     Ok(StartRunRecord {
         run: created_run,
         created: true,
@@ -875,7 +883,7 @@ fn stream_terminal_event_label(state: RunState) -> &'static str {
     }
 }
 
-fn read_stream_text_tx(
+pub(crate) fn read_stream_text_tx(
     tx: &Transaction<'_>,
     run_id: &RunId,
     expected_total: u64,

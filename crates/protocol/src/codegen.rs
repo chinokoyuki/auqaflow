@@ -3,6 +3,10 @@ use std::collections::BTreeSet;
 use schemars::generate::{SchemaGenerator, SchemaSettings};
 use serde_json::{Map, Value, json};
 
+use crate::chat::{
+    ChatContextPreviewParams, ChatContextPreviewResult, ChatHistoryParams, ChatHistoryResult,
+    ChatTurnLookupParams, ChatTurnLookupResult, ChatTurnStartParams, ChatTurnStartResult,
+};
 use crate::envelope::{RpcErrorObject, RpcRequest, RpcResponse};
 use crate::profiles::{
     CredentialClearParams, CredentialClearResult, CredentialSetParams, CredentialSetResult,
@@ -16,12 +20,13 @@ use crate::runs::{
     SessionListResult, WorkspaceOpenParams,
 };
 use crate::types::{
-    CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD, HealthParams, HealthResult, InitializeParams,
-    InitializeResult, MAX_FRAME_BYTES, PROFILE_DELETE_METHOD, PROFILE_IMPORT_METHOD,
-    PROFILE_LIST_METHOD, PROFILE_UPDATE_METHOD, PROTOCOL_MAJOR, PROTOCOL_MINOR, RUN_CANCEL_METHOD,
-    RUN_GET_METHOD, RUN_OUTPUT_METHOD, RUN_START_METHOD, RUN_STREAM_START_METHOD,
-    RUN_SUBSCRIBE_METHOD, SESSION_CREATE_METHOD, SESSION_GET_METHOD, SESSION_LIST_METHOD,
-    WORKSPACE_OPEN_METHOD,
+    CHAT_CONTEXT_PREVIEW_METHOD, CHAT_HISTORY_METHOD, CHAT_TURN_LOOKUP_METHOD,
+    CHAT_TURN_START_METHOD, CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD, HealthParams,
+    HealthResult, InitializeParams, InitializeResult, MAX_FRAME_BYTES, PROFILE_DELETE_METHOD,
+    PROFILE_IMPORT_METHOD, PROFILE_LIST_METHOD, PROFILE_UPDATE_METHOD, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_OUTPUT_METHOD, RUN_START_METHOD,
+    RUN_STREAM_START_METHOD, RUN_SUBSCRIBE_METHOD, SESSION_CREATE_METHOD, SESSION_GET_METHOD,
+    SESSION_LIST_METHOD, WORKSPACE_OPEN_METHOD,
 };
 
 pub struct GeneratedArtifacts {
@@ -87,6 +92,24 @@ pub fn generate_artifacts() -> GeneratedArtifacts {
     });
     let run_output_p = schema_value(&mut generator, |g| g.subschema_for::<RunOutputParams>());
     let run_output_r = schema_value(&mut generator, |g| g.subschema_for::<RunOutputResult>());
+    let chat_preview_p = schema_value(&mut generator, |g| {
+        g.subschema_for::<ChatContextPreviewParams>()
+    });
+    let chat_preview_r = schema_value(&mut generator, |g| {
+        g.subschema_for::<ChatContextPreviewResult>()
+    });
+    let chat_turn_start_p =
+        schema_value(&mut generator, |g| g.subschema_for::<ChatTurnStartParams>());
+    let chat_turn_start_r =
+        schema_value(&mut generator, |g| g.subschema_for::<ChatTurnStartResult>());
+    let chat_history_p = schema_value(&mut generator, |g| g.subschema_for::<ChatHistoryParams>());
+    let chat_history_r = schema_value(&mut generator, |g| g.subschema_for::<ChatHistoryResult>());
+    let chat_lookup_p = schema_value(&mut generator, |g| {
+        g.subschema_for::<ChatTurnLookupParams>()
+    });
+    let chat_lookup_r = schema_value(&mut generator, |g| {
+        g.subschema_for::<ChatTurnLookupResult>()
+    });
     let workspace_info = schema_value(&mut generator, |g| {
         g.subschema_for::<crate::runs::WorkspaceInfo>()
     });
@@ -185,6 +208,22 @@ pub fn generate_artifacts() -> GeneratedArtifacts {
     methods.insert(
         RUN_OUTPUT_METHOD.to_owned(),
         json!({ "params": run_output_p, "result": run_output_r }),
+    );
+    methods.insert(
+        CHAT_CONTEXT_PREVIEW_METHOD.to_owned(),
+        json!({ "params": chat_preview_p, "result": chat_preview_r }),
+    );
+    methods.insert(
+        CHAT_TURN_START_METHOD.to_owned(),
+        json!({ "params": chat_turn_start_p, "result": chat_turn_start_r }),
+    );
+    methods.insert(
+        CHAT_HISTORY_METHOD.to_owned(),
+        json!({ "params": chat_history_p, "result": chat_history_r }),
+    );
+    methods.insert(
+        CHAT_TURN_LOOKUP_METHOD.to_owned(),
+        json!({ "params": chat_lookup_p, "result": chat_lookup_r }),
     );
     root.insert("methods".to_owned(), Value::Object(methods));
     root.insert(

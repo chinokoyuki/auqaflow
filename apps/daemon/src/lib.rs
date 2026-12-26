@@ -253,7 +253,8 @@ where
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut active_tasks = 0usize;
     let mut active_runs_rx = service.active_runs_watch();
-    let mut degraded_exit = false;
+    let mut lifecycle_rx = service.lifecycle_recovery_watch();
+    let mut degraded_exit = service.is_degraded();
 
     tokio::pin!(shutdown);
     let idle_sleep = tokio::time::sleep(config.idle_grace);
@@ -275,6 +276,12 @@ where
                     break;
                 }
                 idle_sleep.as_mut().reset(tokio::time::Instant::now() + config.idle_grace);
+            }
+            _ = lifecycle_rx.changed() => {
+                if service.is_degraded() {
+                    degraded_exit = true;
+                    break;
+                }
             }
             incoming = incoming_rx.recv() => {
                 match incoming {

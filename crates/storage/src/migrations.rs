@@ -10,6 +10,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, MIGRATION_V2),
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
+    (5, MIGRATION_V5),
 ];
 
 const MIGRATION_V1: &str = r#"
@@ -75,6 +76,7 @@ pub const MIGRATION_V1_SQL: &str = MIGRATION_V1;
 pub const MIGRATION_V2_SQL: &str = MIGRATION_V2;
 pub const MIGRATION_V3_SQL: &str = MIGRATION_V3;
 pub const MIGRATION_V4_SQL: &str = MIGRATION_V4;
+pub const MIGRATION_V5_SQL: &str = MIGRATION_V5;
 
 const MIGRATION_V2: &str = r#"
 CREATE TABLE provider_profiles (
@@ -148,6 +150,28 @@ CREATE TABLE run_stream_segments (
     created_at_ms INTEGER NOT NULL,
     PRIMARY KEY(run_id, byte_offset),
     UNIQUE(run_id, event_seq)
+);
+"#;
+
+const MIGRATION_V5: &str = r#"
+CREATE TABLE turn_contexts (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    policy_version TEXT NOT NULL,
+    history_watermark TEXT NOT NULL,
+    context_hash TEXT NOT NULL,
+    max_bytes INTEGER NOT NULL,
+    max_turns INTEGER NOT NULL,
+    max_estimated_tokens INTEGER NOT NULL,
+    history_bytes INTEGER NOT NULL,
+    estimated_tokens INTEGER NOT NULL,
+    total_input_bytes INTEGER NOT NULL,
+    session_total_runs INTEGER NOT NULL,
+    scanned_runs INTEGER NOT NULL,
+    included_run_ids TEXT NOT NULL,
+    included_message_ids TEXT NOT NULL,
+    omitted_by_reason TEXT NOT NULL,
+    omitted_sample TEXT NOT NULL,
+    omitted_total INTEGER NOT NULL
 );
 "#;
 

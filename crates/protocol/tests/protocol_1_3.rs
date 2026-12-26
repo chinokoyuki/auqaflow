@@ -62,8 +62,14 @@ fn minor_versions_gate_run_stream_capability_and_methods() {
     assert!(s13.supports_v13_methods() && s13.supports_capability(CAP_RUN_STREAM));
 
     let (s_future, i_future) = negotiate(ProtocolVersion::new(1, 99), None);
-    assert_eq!(i_future.protocol_version, PROTOCOL_VERSION_1_3);
-    assert!(s_future.supports_v13_methods());
+    assert_eq!(
+        i_future.protocol_version,
+        auqaflow_protocol::PROTOCOL_VERSION_1_4
+    );
+    assert!(s_future.supports_v13_methods() && s_future.supports_v14_methods());
+    assert!(s_future.supports_capability(auqaflow_protocol::CAP_CHAT));
+    assert!(!s13.supports_capability(auqaflow_protocol::CAP_CHAT));
+    assert_eq!(i13.protocol_version, PROTOCOL_VERSION_1_3);
 
     let (s_subset, i_subset) = negotiate(PROTOCOL_VERSION_1_3, Some(json!(["run", "events"])));
     assert_eq!(i_subset.capabilities, vec!["run", "events"]);

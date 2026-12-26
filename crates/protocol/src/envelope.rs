@@ -21,6 +21,7 @@ pub const NOT_FOUND: i64 = -32004;
 pub const CONFLICT: i64 = -32005;
 pub const INVALID_CURSOR: i64 = -32006;
 pub const STORE_IDENTITY_MISMATCH: i64 = -32007;
+pub const HISTORY_CONSENT_REQUIRED: i64 = -32008;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]

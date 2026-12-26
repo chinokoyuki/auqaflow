@@ -1386,6 +1386,11 @@ impl RunStore for CancelGateStore {
         mark_vault_ref_cleanup_pending(r: &str, n: i64) -> (),
         reconcile_vault_journal(n: i64, e: &[String]) -> Vec<auqaflow_core::VaultJournalEntry>,
         delete_vault_journal_entries(s: Vec<String>, n: i64) -> (),
+        read_history_candidates(s: auqaflow_core::SessionId, l: u32) -> auqaflow_core::HistoryCandidatesSnapshot,
+        read_history_pair_texts(s: auqaflow_core::SessionId, e: Vec<(String, u64, u64)>) -> Vec<auqaflow_core::HistoryPairText>,
+        get_turn_context(r: RunId) -> Option<auqaflow_core::TurnContextRecord>,
+        start_turn_run_record(p: auqaflow_core::CreateTurnRunParams) -> auqaflow_core::TurnRunRecord,
+        list_chat_history(s: auqaflow_core::SessionId, o: u32, l: u32) -> auqaflow_core::ChatHistoryPage,
     );
 
     fn cancel_run(

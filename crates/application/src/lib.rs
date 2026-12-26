@@ -1,8 +1,14 @@
+pub mod context;
 pub mod fixtures;
 pub mod profiles;
 pub mod runs;
 
 pub use auqaflow_core::BoundProfileCredential;
+pub use context::{
+    ConversationPreviewInput, ConversationPreviewOutcome, ConversationTurnInput,
+    ConversationTurnLookup, HistoryConsentInput, StartConversationTurnOutcome,
+    assemble_conversation_context,
+};
 pub use profiles::{
     InMemoryCredentialVault, ProfileDeleteView, ProfileImportView, ProfileService,
     ProfileUpdatePatch, ProfileView, vault_target_for,
@@ -11,9 +17,10 @@ pub use profiles::{
 pub use runs::{
     DEFAULT_LONG_POLL_WAIT_MS, DEFAULT_MOCK_STEPS, DEFAULT_PAGE_LIMIT,
     DEFAULT_RUN_OUTPUT_PAGE_BYTES, DEFAULT_STEP_DELAY_MS, DEFAULT_STREAM_BATCH_BYTES,
-    DEFAULT_STREAM_FLUSH_INTERVAL_MS, MAX_EVENT_PAGE_BYTES, MAX_LONG_POLL_WAIT_MS, MAX_MOCK_STEPS,
-    MAX_PAGE_LIMIT, MAX_RUN_OUTPUT_PAGE_BYTES, MAX_STEP_DELAY_MS, MAX_STREAM_RUN_OUTPUT_BYTES,
-    RunService, ServiceError, StartProfileStreamInput, StartRunInput, StreamRunConfig,
+    DEFAULT_STREAM_FLUSH_INTERVAL_MS, HistoryConsentDetails, MAX_EVENT_PAGE_BYTES,
+    MAX_LONG_POLL_WAIT_MS, MAX_MOCK_STEPS, MAX_PAGE_LIMIT, MAX_RUN_OUTPUT_PAGE_BYTES,
+    MAX_STEP_DELAY_MS, MAX_STREAM_RUN_OUTPUT_BYTES, RunService, ServiceError,
+    StartProfileStreamInput, StartRunInput, StreamRunConfig,
 };
 
 use std::fmt;

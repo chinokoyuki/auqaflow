@@ -3,10 +3,12 @@ use std::future::Future;
 use std::path::PathBuf;
 
 use crate::{
-    CreateRunParams, CreateStreamRunParams, EventPage, NewProfile, ProfileDuplicateMode,
+    ChatHistoryPage, CreateRunParams, CreateStreamRunParams, CreateTurnRunParams, EventPage,
+    HistoryCandidatesSnapshot, HistoryPairText, NewProfile, ProfileDuplicateMode,
     ProfileImportStorageResult, ProfileUpdateStorageResult, ProfileUpdateValues, ProviderProfile,
     Run, RunId, Session, SessionId, StartRunRecord, StoredMessage, StreamBatchCommit,
-    StreamFinalizeRequest, StreamOutputPage, VaultJournalEntry, Workspace, WorkspaceId,
+    StreamFinalizeRequest, StreamOutputPage, TurnContextRecord, TurnRunRecord, VaultJournalEntry,
+    Workspace, WorkspaceId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +21,8 @@ pub enum StorageError {
     InvalidCursor { cursor: u64, tail: u64 },
     InvalidByteOffset,
     InvalidStreamSegment,
+    HistoryChanged,
+    ConcurrentTurn,
     StoreLocked,
     Busy,
     WriterUnavailable,
@@ -49,6 +53,8 @@ impl fmt::Display for StorageError {
             Self::InvalidStreamSegment => f.write_str(
                 "stream segment exceeds maximum durable event size; split into smaller batches",
             ),
+            Self::HistoryChanged => f.write_str("session history changed since context snapshot"),
+            Self::ConcurrentTurn => f.write_str("concurrent turn active in session"),
             Self::StoreLocked => f.write_str("another live daemon already owns this store"),
             Self::Busy => f.write_str("storage is temporarily busy"),
             Self::WriterUnavailable => f.write_str("storage writer is unavailable"),
@@ -248,4 +254,33 @@ pub trait RunStore: Send + Sync {
         ref_suffixes: Vec<String>,
         now_ms: i64,
     ) -> impl Future<Output = Result<(), StorageError>> + Send;
+
+    fn read_history_candidates(
+        &self,
+        session_id: SessionId,
+        scan_limit: u32,
+    ) -> impl Future<Output = Result<HistoryCandidatesSnapshot, StorageError>> + Send;
+
+    fn read_history_pair_texts(
+        &self,
+        session_id: SessionId,
+        expected: Vec<(String, u64, u64)>,
+    ) -> impl Future<Output = Result<Vec<HistoryPairText>, StorageError>> + Send;
+
+    fn get_turn_context(
+        &self,
+        run_id: RunId,
+    ) -> impl Future<Output = Result<Option<TurnContextRecord>, StorageError>> + Send;
+
+    fn start_turn_run_record(
+        &self,
+        params: CreateTurnRunParams,
+    ) -> impl Future<Output = Result<TurnRunRecord, StorageError>> + Send;
+
+    fn list_chat_history(
+        &self,
+        session_id: SessionId,
+        offset: u32,
+        limit: u32,
+    ) -> impl Future<Output = Result<ChatHistoryPage, StorageError>> + Send;
 }

@@ -1,3 +1,4 @@
+mod context;
 mod credential;
 mod model;
 mod profile;
@@ -5,6 +6,21 @@ mod provider;
 mod session_run;
 mod storage;
 
+pub use context::{
+    CHAT_CONTEXT_POLICY_V1, CHAT_HASH_HEX_LEN, CHAT_HISTORY_MAX_LIMIT, CHAT_OMITTED_SAMPLE_LIMIT,
+    CHAT_SCAN_MAX_RUNS, CHAT_SCAN_MIN_RUNS, ChatContextBudget, ChatHistoryPage,
+    ChatTurnHistoryItem, ContextSelectionPlan, CreateTurnRunParams, DEFAULT_CHAT_CONTEXT_BYTES,
+    DEFAULT_CHAT_CONTEXT_TURNS, DEFAULT_CHAT_ESTIMATED_TOKENS, HistoryCandidateMeta,
+    HistoryCandidatesSnapshot, HistoryPairText, MAX_CHAT_CONTEXT_BYTES, MAX_CHAT_CONTEXT_TURNS,
+    MAX_CHAT_ESTIMATED_TOKENS, MIN_CHAT_CONTEXT_BYTES, MIN_CHAT_ESTIMATED_TOKENS,
+    OMIT_REASON_BUDGET_BYTES, OMIT_REASON_BUDGET_TOKENS, OMIT_REASON_BUDGET_TURNS,
+    OMIT_REASON_CANCELLED, OMIT_REASON_FAILED, OMIT_REASON_IN_PROGRESS, OMIT_REASON_INCOMPLETE,
+    OMIT_REASON_INTERRUPTED, OMIT_REASON_LEGACY_MOCK, OMIT_REASON_MAX_TOKENS, OMIT_REASON_PARTIAL,
+    OMIT_REASON_SCAN_WINDOW, OmittedReasonCount, OmittedRunInfo, TurnContextMeta,
+    TurnContextRecord, TurnRunRecord, build_messages_from_pairs, build_omitted_counts,
+    candidate_omission_reason, context_input_hash, estimate_tokens, history_watermark_hash,
+    select_context_pairs, sha256_hex,
+};
 pub use credential::{Credential, CredentialError, CredentialRef, CredentialStore};
 pub use model::{FinishReason, Message, ModelRequest, ModelResponse, Role, TokenUsage};
 pub use profile::{

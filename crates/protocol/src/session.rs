@@ -64,6 +64,12 @@ impl ProtocolSession {
         })
     }
 
+    pub fn supports_v14_methods(&self) -> bool {
+        self.negotiated.is_some_and(|version| {
+            version.major == PROTOCOL_VERSION_1_0.major && version.minor >= 4
+        })
+    }
+
     pub fn supports_capability(&self, cap: &str) -> bool {
         self.negotiated_caps.iter().any(|item| item == cap)
     }
@@ -138,8 +144,20 @@ impl ProtocolSession {
                 crate::types::CAP_PROFILE,
                 crate::types::CAP_CREDENTIAL,
             ];
-            let supported_caps: &[&str] = if negotiated.minor >= 3 {
+            const CAPS_V1_3: &[&str] = &[
+                CAP_HEALTH,
+                CAP_WORKSPACE,
+                CAP_SESSION,
+                CAP_RUN,
+                CAP_EVENTS,
+                crate::types::CAP_PROFILE,
+                crate::types::CAP_CREDENTIAL,
+                crate::types::CAP_RUN_STREAM,
+            ];
+            let supported_caps: &[&str] = if negotiated.minor >= 4 {
                 SERVER_CAPABILITIES
+            } else if negotiated.minor == 3 {
+                CAPS_V1_3
             } else if negotiated.minor == 2 {
                 CAPS_V1_2
             } else if negotiated.minor == 1 {

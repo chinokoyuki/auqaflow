@@ -2,8 +2,125 @@
 // Do not edit by hand.
 
 export const AUQAFLOW_PROTOCOL_MAJOR = 1;
-export const AUQAFLOW_PROTOCOL_MINOR = 3;
+export const AUQAFLOW_PROTOCOL_MINOR = 4;
 export const AUQAFLOW_MAX_FRAME_BYTES = 1048576;
+
+export interface ChatContextInfo {
+  context_hash: string;
+  estimated_tokens: number;
+  history_bytes: number;
+  history_watermark: string;
+  included_message_ids: Array<number>;
+  included_run_ids: Array<string>;
+  max_bytes: number;
+  max_estimated_tokens: number;
+  max_turns: number;
+  omitted_by_reason: Array<OmittedReasonCountInfo>;
+  omitted_sample: Array<OmittedTurnInfo>;
+  omitted_total: number;
+  policy_version: string;
+  scanned_runs: number;
+  session_total_runs: number;
+  total_input_bytes: number;
+}
+
+export interface ChatContextPreviewParams {
+  expected_base_url: string;
+  expected_profile_revision: string;
+  expected_store_identity: string;
+  max_context_bytes?: number | null;
+  max_context_turns?: number | null;
+  max_estimated_tokens?: number | null;
+  profile_id: string;
+  prompt: string;
+  session_id: string;
+}
+
+export interface ChatContextPreviewResult {
+  base_url: string;
+  context: ChatContextInfo;
+  destination_changed: boolean;
+  model: string;
+  prior_destinations: Array<RunSelectionInfo>;
+  profile_id: string;
+  profile_revision: string;
+  protocol: string;
+  requires_consent: boolean;
+}
+
+export interface ChatHistoryParams {
+  expected_store_identity: string;
+  limit?: number | null;
+  offset?: number | null;
+  session_id: string;
+}
+
+export interface ChatHistoryResult {
+  has_more: boolean;
+  next_offset?: number | null;
+  session_id: string;
+  turns: Array<ChatTurnSummaryInfo>;
+}
+
+export interface ChatTurnLookupParams {
+  expected_store_identity: string;
+  request_key: string;
+  session_id: string;
+}
+
+export interface ChatTurnLookupResult {
+  turn?: ChatTurnReplayInfo | null;
+}
+
+export interface ChatTurnReplayInfo {
+  context: ChatContextInfo;
+  expected_base_url: string;
+  expected_profile_revision: string;
+  max_context_bytes: number;
+  max_context_turns: number;
+  max_estimated_tokens: number;
+  max_output_tokens?: number | null;
+  profile_id: string;
+  run: RunInfo;
+}
+
+export interface ChatTurnStartParams {
+  expected_base_url: string;
+  expected_context_hash?: string | null;
+  expected_history_watermark?: string | null;
+  expected_profile_revision: string;
+  expected_store_identity: string;
+  history_consent?: HistoryConsentParams | null;
+  max_context_bytes?: number | null;
+  max_context_turns?: number | null;
+  max_estimated_tokens?: number | null;
+  max_output_tokens?: number | null;
+  profile_id: string;
+  prompt: string;
+  request_key: string;
+  session_id: string;
+}
+
+export interface ChatTurnStartResult {
+  context: ChatContextInfo;
+  created: boolean;
+  expected_profile_revision: string;
+  run: RunInfo;
+}
+
+export interface ChatTurnSummaryInfo {
+  context?: ChatContextInfo | null;
+  finish_reason?: string | null;
+  last_event_seq: number;
+  message_status: string;
+  output_bytes?: number | null;
+  prompt_preview: string;
+  run_id: string;
+  selection?: RunSelectionInfo | null;
+  state: RunStateWire;
+  stop_reason?: string | null;
+  usage?: TokenUsageInfo | null;
+}
 
 export interface CredentialClearParams {
   expected_store_identity: string;
@@ -51,6 +168,19 @@ export interface HealthResult {
 
 export type HealthStatus = "ok";
 
+export interface HistoryConsentParams {
+  confirm_share: boolean;
+  context_hash: string;
+  history_watermark: string;
+  session_id: string;
+  store_identity: string;
+  target_base_url: string;
+  target_model: string;
+  target_profile_id: string;
+  target_profile_revision: string;
+  target_protocol: string;
+}
+
 export interface InitializeParams {
   capabilities?: Array<string> | null;
   client_name: string;
@@ -90,6 +220,16 @@ export interface ModelCapabilitiesPatch {
   streaming?: boolean | null;
   tool_use?: boolean | null;
   usage?: boolean | null;
+}
+
+export interface OmittedReasonCountInfo {
+  count: number;
+  reason: string;
+}
+
+export interface OmittedTurnInfo {
+  reason: string;
+  run_id: string;
 }
 
 export interface ProfileDeleteParams {
@@ -362,6 +502,10 @@ export interface WorkspaceOpenParams {
 }
 
 export interface AuqaflowMethods {
+  "chat.context_preview": { params: ChatContextPreviewParams; result: ChatContextPreviewResult };
+  "chat.history": { params: ChatHistoryParams; result: ChatHistoryResult };
+  "chat.turn_lookup": { params: ChatTurnLookupParams; result: ChatTurnLookupResult };
+  "chat.turn_start": { params: ChatTurnStartParams; result: ChatTurnStartResult };
   "credential.clear": { params: CredentialClearParams; result: CredentialClearResult };
   "credential.set": { params: CredentialSetParams; result: CredentialSetResult };
   health: { params: HealthParams; result: HealthResult };

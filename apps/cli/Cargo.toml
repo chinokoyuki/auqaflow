@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 auqaflow-client = { workspace = true }
+auqaflow-core = { workspace = true }
 auqaflow-platform = { workspace = true }
 auqaflow-protocol = { workspace = true }
 clap = { workspace = true }

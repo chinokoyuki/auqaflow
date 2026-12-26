@@ -1,5 +1,551 @@
 {
   "$defs": {
+    "ChatContextInfo": {
+      "properties": {
+        "context_hash": {
+          "type": "string"
+        },
+        "estimated_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "history_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "history_watermark": {
+          "type": "string"
+        },
+        "included_message_ids": {
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "included_run_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_estimated_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_turns": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "omitted_by_reason": {
+          "items": {
+            "$ref": "#/$defs/OmittedReasonCountInfo"
+          },
+          "type": "array"
+        },
+        "omitted_sample": {
+          "items": {
+            "$ref": "#/$defs/OmittedTurnInfo"
+          },
+          "type": "array"
+        },
+        "omitted_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "policy_version": {
+          "type": "string"
+        },
+        "scanned_runs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_total_runs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_input_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "policy_version",
+        "history_watermark",
+        "context_hash",
+        "max_bytes",
+        "max_turns",
+        "max_estimated_tokens",
+        "history_bytes",
+        "estimated_tokens",
+        "total_input_bytes",
+        "session_total_runs",
+        "scanned_runs",
+        "included_run_ids",
+        "included_message_ids",
+        "omitted_by_reason",
+        "omitted_sample",
+        "omitted_total"
+      ],
+      "type": "object"
+    },
+    "ChatContextPreviewParams": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_base_url": {
+          "type": "string"
+        },
+        "expected_profile_revision": {
+          "type": "string"
+        },
+        "expected_store_identity": {
+          "type": "string"
+        },
+        "max_context_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_context_turns": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_estimated_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "prompt",
+        "profile_id",
+        "expected_base_url",
+        "expected_profile_revision",
+        "expected_store_identity"
+      ],
+      "type": "object"
+    },
+    "ChatContextPreviewResult": {
+      "properties": {
+        "base_url": {
+          "type": "string"
+        },
+        "context": {
+          "$ref": "#/$defs/ChatContextInfo"
+        },
+        "destination_changed": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string"
+        },
+        "prior_destinations": {
+          "items": {
+            "$ref": "#/$defs/RunSelectionInfo"
+          },
+          "type": "array"
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "profile_revision": {
+          "type": "string"
+        },
+        "protocol": {
+          "type": "string"
+        },
+        "requires_consent": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "model",
+        "protocol",
+        "base_url",
+        "profile_id",
+        "profile_revision",
+        "context",
+        "destination_changed",
+        "requires_consent",
+        "prior_destinations"
+      ],
+      "type": "object"
+    },
+    "ChatHistoryParams": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_store_identity": {
+          "type": "string"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "expected_store_identity"
+      ],
+      "type": "object"
+    },
+    "ChatHistoryResult": {
+      "properties": {
+        "has_more": {
+          "type": "boolean"
+        },
+        "next_offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "turns": {
+          "items": {
+            "$ref": "#/$defs/ChatTurnSummaryInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "session_id",
+        "turns",
+        "has_more"
+      ],
+      "type": "object"
+    },
+    "ChatTurnLookupParams": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_store_identity": {
+          "type": "string"
+        },
+        "request_key": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "request_key",
+        "expected_store_identity"
+      ],
+      "type": "object"
+    },
+    "ChatTurnLookupResult": {
+      "properties": {
+        "turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatTurnReplayInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ChatTurnReplayInfo": {
+      "properties": {
+        "context": {
+          "$ref": "#/$defs/ChatContextInfo"
+        },
+        "expected_base_url": {
+          "type": "string"
+        },
+        "expected_profile_revision": {
+          "type": "string"
+        },
+        "max_context_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_context_turns": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_estimated_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_output_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "run": {
+          "$ref": "#/$defs/RunInfo"
+        }
+      },
+      "required": [
+        "run",
+        "context",
+        "profile_id",
+        "expected_base_url",
+        "expected_profile_revision",
+        "max_context_bytes",
+        "max_context_turns",
+        "max_estimated_tokens"
+      ],
+      "type": "object"
+    },
+    "ChatTurnStartParams": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_base_url": {
+          "type": "string"
+        },
+        "expected_context_hash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_history_watermark": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_profile_revision": {
+          "type": "string"
+        },
+        "expected_store_identity": {
+          "type": "string"
+        },
+        "history_consent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HistoryConsentParams"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_context_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_context_turns": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_estimated_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_output_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "request_key": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "request_key",
+        "prompt",
+        "profile_id",
+        "expected_base_url",
+        "expected_profile_revision",
+        "expected_store_identity"
+      ],
+      "type": "object"
+    },
+    "ChatTurnStartResult": {
+      "properties": {
+        "context": {
+          "$ref": "#/$defs/ChatContextInfo"
+        },
+        "created": {
+          "type": "boolean"
+        },
+        "expected_profile_revision": {
+          "type": "string"
+        },
+        "run": {
+          "$ref": "#/$defs/RunInfo"
+        }
+      },
+      "required": [
+        "run",
+        "created",
+        "context",
+        "expected_profile_revision"
+      ],
+      "type": "object"
+    },
+    "ChatTurnSummaryInfo": {
+      "properties": {
+        "context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatContextInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finish_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_event_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "message_status": {
+          "type": "string"
+        },
+        "output_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "prompt_preview": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "selection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunSelectionInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/RunStateWire"
+        },
+        "stop_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenUsageInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "state",
+        "message_status",
+        "last_event_seq",
+        "prompt_preview"
+      ],
+      "type": "object"
+    },
     "CredentialClearParams": {
       "additionalProperties": false,
       "properties": {
@@ -168,6 +714,54 @@
       ],
       "type": "string"
     },
+    "HistoryConsentParams": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm_share": {
+          "type": "boolean"
+        },
+        "context_hash": {
+          "type": "string"
+        },
+        "history_watermark": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "store_identity": {
+          "type": "string"
+        },
+        "target_base_url": {
+          "type": "string"
+        },
+        "target_model": {
+          "type": "string"
+        },
+        "target_profile_id": {
+          "type": "string"
+        },
+        "target_profile_revision": {
+          "type": "string"
+        },
+        "target_protocol": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "confirm_share",
+        "context_hash",
+        "history_watermark",
+        "session_id",
+        "target_profile_id",
+        "target_profile_revision",
+        "target_protocol",
+        "target_base_url",
+        "target_model",
+        "store_identity"
+      ],
+      "type": "object"
+    },
     "InitializeParams": {
       "properties": {
         "capabilities": {
@@ -330,6 +924,38 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "OmittedReasonCountInfo": {
+      "properties": {
+        "count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "count"
+      ],
+      "type": "object"
+    },
+    "OmittedTurnInfo": {
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "reason"
+      ],
       "type": "object"
     },
     "ProfileDeleteParams": {
@@ -1456,6 +2082,38 @@
     }
   },
   "methods": {
+    "chat.context_preview": {
+      "params": {
+        "$ref": "#/$defs/ChatContextPreviewParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ChatContextPreviewResult"
+      }
+    },
+    "chat.history": {
+      "params": {
+        "$ref": "#/$defs/ChatHistoryParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ChatHistoryResult"
+      }
+    },
+    "chat.turn_lookup": {
+      "params": {
+        "$ref": "#/$defs/ChatTurnLookupParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ChatTurnLookupResult"
+      }
+    },
+    "chat.turn_start": {
+      "params": {
+        "$ref": "#/$defs/ChatTurnStartParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ChatTurnStartResult"
+      }
+    },
     "credential.clear": {
       "params": {
         "$ref": "#/$defs/CredentialClearParams"

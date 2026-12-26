@@ -5,15 +5,21 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use auqaflow_core::{
-    CreateRunParams, CreateStreamRunParams, EventPage, FinishReason, MAX_BASE_URL_BYTES,
+    CHAT_HASH_HEX_LEN, CHAT_HISTORY_MAX_LIMIT, ChatContextBudget, ChatHistoryPage, CreateRunParams,
+    CreateStreamRunParams, CreateTurnRunParams, EventPage, FinishReason, MAX_BASE_URL_BYTES,
     MAX_PROMPT_BYTES, MAX_REQUEST_KEY_BYTES, MAX_STREAM_SEGMENT_BYTES, MAX_TITLE_BYTES, Message,
     ModelRequest, Provider, ProviderError, Run, RunId, RunSelection, RunState, RunStore, Session,
     SessionId, StorageError, StoredMessage, StreamEvent, StreamFinalizeRequest, StreamOutputPage,
-    Workspace, WorkspaceId, normalize_base_url, validate_profile_id,
+    TurnContextRecord, Workspace, WorkspaceId, normalize_base_url, validate_profile_id,
 };
 use auqaflow_providers::{ProviderRegistry, ProviderRegistryError};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Mutex as TokioMutex, oneshot, watch};
 
+use crate::context::{
+    ConversationPreviewInput, ConversationPreviewOutcome, ConversationTurnInput,
+    ConversationTurnLookup, HistoryConsentInput, StartConversationTurnOutcome,
+    assemble_conversation_context,
+};
 use crate::profiles::ProfileService;
 
 pub const MAX_PAGE_LIMIT: u32 = 100;
@@ -78,6 +84,20 @@ const RETRY_INITIAL_BACKOFF_MS: u64 = 50;
 const RETRY_MAX_BACKOFF_MS: u64 = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryConsentDetails {
+    pub context_hash: String,
+    pub history_watermark: String,
+    pub session_id: String,
+    pub target_profile_id: String,
+    pub target_profile_revision: String,
+    pub target_protocol: String,
+    pub target_base_url: String,
+    pub target_model: String,
+    pub store_identity: String,
+    pub prior_destinations: Vec<RunSelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceError {
     InvalidInput(&'static str),
     NotFound(&'static str),
@@ -89,6 +109,7 @@ pub enum ServiceError {
     VaultUnavailable,
     StoreIdentityMismatch,
     Unavailable,
+    HistoryConsentRequired { details: Box<HistoryConsentDetails> },
 }
 
 impl std::fmt::Display for ServiceError {
@@ -110,6 +131,9 @@ impl std::fmt::Display for ServiceError {
                 f.write_str("daemon store identity does not match the requested data directory")
             }
             Self::Unavailable => f.write_str("service is temporarily unavailable"),
+            Self::HistoryConsentRequired { .. } => {
+                f.write_str("explicit history consent required for the selected destination")
+            }
         }
     }
 }
@@ -128,6 +152,12 @@ impl From<StorageError> for ServiceError {
             StorageError::InvalidStreamSegment => {
                 Self::InvalidInput("stream segment exceeds maximum durable event size")
             }
+            StorageError::HistoryChanged => {
+                Self::Conflict("session history changed during admission; re-preview and retry")
+            }
+            StorageError::ConcurrentTurn => Self::Conflict(
+                "concurrent turn active in session; wait for completion or cancel first",
+            ),
             StorageError::StoreLocked => Self::StoreLocked,
             StorageError::ProfileConflict => {
                 Self::Conflict("profile id already exists; choose --replace or update")
@@ -164,14 +194,51 @@ struct LifecycleGate {
     active: HashMap<RunId, ActiveRegistration>,
 }
 
+#[derive(Clone)]
+struct LifecycleSignal {
+    flag: Arc<AtomicBool>,
+    gate: Arc<Mutex<LifecycleGate>>,
+    active_watch_tx: watch::Sender<usize>,
+    in_flight_watch_tx: watch::Sender<usize>,
+    degraded_watch_tx: watch::Sender<bool>,
+}
+
+impl LifecycleSignal {
+    fn trigger(&self) {
+        let (active_count, pending_in_flight) = {
+            let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            // Atomically close new run admission together with marking recovery required.
+            gate.shutting_down = true;
+            self.flag.store(true, Ordering::SeqCst);
+            (
+                gate.active.len(),
+                gate.in_flight_starts + gate.in_flight_cancels,
+            )
+        };
+        // send_replace notifies even when active_count itself did not change (e.g. zero workers).
+        self.active_watch_tx.send_replace(active_count);
+        self.in_flight_watch_tx.send_replace(pending_in_flight);
+        self.degraded_watch_tx.send_replace(true);
+    }
+
+    fn is_triggered(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.degraded_watch_tx.subscribe()
+    }
+}
+
 struct ServiceShared<S: RunStore> {
     store: Arc<S>,
     provider: Arc<dyn Provider>,
-    gate: Mutex<LifecycleGate>,
+    gate: Arc<Mutex<LifecycleGate>>,
     active_count: AtomicUsize,
     active_watch_tx: watch::Sender<usize>,
     in_flight_watch_tx: watch::Sender<usize>,
-    degraded: Arc<AtomicBool>,
+    degraded: LifecycleSignal,
+    admission_stripes: Vec<Arc<TokioMutex<()>>>,
 }
 
 pub struct RunService<S: RunStore> {
@@ -191,20 +258,30 @@ impl<S: RunStore + 'static> RunService<S> {
     ) -> Self {
         let (active_watch_tx, _) = watch::channel(0usize);
         let (in_flight_watch_tx, _) = watch::channel(0usize);
+        let (degraded_watch_tx, _) = watch::channel(false);
+        let gate = Arc::new(Mutex::new(LifecycleGate {
+            shutting_down: false,
+            in_flight_starts: 0,
+            in_flight_cancels: 0,
+            active: HashMap::new(),
+        }));
+        let lifecycle_signal = LifecycleSignal {
+            flag: Arc::new(AtomicBool::new(false)),
+            gate: Arc::clone(&gate),
+            active_watch_tx: active_watch_tx.clone(),
+            in_flight_watch_tx: in_flight_watch_tx.clone(),
+            degraded_watch_tx,
+        };
         Self {
             shared: Arc::new(ServiceShared {
                 store,
                 provider,
-                gate: Mutex::new(LifecycleGate {
-                    shutting_down: false,
-                    in_flight_starts: 0,
-                    in_flight_cancels: 0,
-                    active: HashMap::new(),
-                }),
+                gate,
                 active_count: AtomicUsize::new(0),
                 active_watch_tx,
                 in_flight_watch_tx,
-                degraded: Arc::new(AtomicBool::new(false)),
+                degraded: lifecycle_signal,
+                admission_stripes: (0..64).map(|_| Arc::new(TokioMutex::new(()))).collect(),
             }),
             commit_watch,
             profiles: None,
@@ -242,6 +319,10 @@ impl<S: RunStore + 'static> RunService<S> {
         self.shared.active_watch_tx.subscribe()
     }
 
+    pub fn lifecycle_recovery_watch(&self) -> watch::Receiver<bool> {
+        self.shared.degraded.subscribe()
+    }
+
     pub fn active_run_count(&self) -> usize {
         self.shared.active_count.load(Ordering::SeqCst)
     }
@@ -256,7 +337,7 @@ impl<S: RunStore + 'static> RunService<S> {
     }
 
     pub fn is_degraded(&self) -> bool {
-        self.shared.degraded.load(Ordering::SeqCst)
+        self.shared.degraded.is_triggered()
     }
 
     pub async fn open_workspace(&self, path: PathBuf) -> Result<Workspace, ServiceError> {
@@ -471,6 +552,244 @@ impl<S: RunStore + 'static> RunService<S> {
         });
 
         result_rx.await.map_err(|_| ServiceError::Unavailable)?
+    }
+
+    pub async fn preview_conversation_turn(
+        &self,
+        input: ConversationPreviewInput,
+    ) -> Result<ConversationPreviewOutcome, ServiceError> {
+        let Some(profiles) = self.profiles.clone() else {
+            return Err(ServiceError::Unavailable);
+        };
+        let budget = validate_conversation_common(
+            &input.prompt,
+            &input.profile_id,
+            &input.expected_base_url,
+            &input.expected_profile_revision,
+            &input.expected_store_identity,
+            profiles.store_key(),
+            input.max_context_bytes,
+            input.max_context_turns,
+            input.max_estimated_tokens,
+        )?;
+
+        let snapshot = profiles.validated_snapshot(&input.profile_id).await?;
+        if snapshot.base_url() != input.expected_base_url {
+            return Err(ServiceError::Conflict(
+                "profile endpoint changed or does not match expected_base_url",
+            ));
+        }
+        if snapshot.revision() != input.expected_profile_revision {
+            return Err(ServiceError::Conflict(
+                "profile revision changed; reload profile and retry",
+            ));
+        }
+
+        let assembled = assemble_conversation_context(
+            &self.shared.store,
+            &input.session_id,
+            &input.prompt,
+            budget,
+        )
+        .await?;
+        let destination_changed = assembled.destination_changed(
+            snapshot.profile_id(),
+            snapshot.protocol().as_str(),
+            snapshot.model(),
+            snapshot.base_url(),
+        );
+        let requires_consent = destination_changed && !assembled.meta.included_run_ids.is_empty();
+        let prior_destinations = assembled.prior_destinations();
+
+        Ok(ConversationPreviewOutcome {
+            profile_id: snapshot.profile_id().to_owned(),
+            model: snapshot.model().to_owned(),
+            protocol: snapshot.protocol().as_str().to_owned(),
+            base_url: snapshot.base_url().to_owned(),
+            profile_revision: snapshot.revision().to_owned(),
+            context: assembled.meta,
+            destination_changed,
+            requires_consent,
+            prior_destinations,
+        })
+    }
+
+    pub async fn start_conversation_turn(
+        &self,
+        input: ConversationTurnInput,
+    ) -> Result<StartConversationTurnOutcome, ServiceError> {
+        let Some(profiles) = self.profiles.clone() else {
+            return Err(ServiceError::Unavailable);
+        };
+        let key_owned = input.request_key.trim().to_owned();
+        if key_owned.is_empty() || input.request_key.len() > MAX_REQUEST_KEY_BYTES {
+            return Err(ServiceError::InvalidInput(
+                "request_key must be 1..=128 bytes",
+            ));
+        }
+        if input.max_output_tokens == Some(0) {
+            return Err(ServiceError::InvalidInput(
+                "max_output_tokens must be positive",
+            ));
+        }
+        let budget = validate_conversation_common(
+            &input.prompt,
+            &input.profile_id,
+            &input.expected_base_url,
+            &input.expected_profile_revision,
+            &input.expected_store_identity,
+            profiles.store_key(),
+            input.max_context_bytes,
+            input.max_context_turns,
+            input.max_estimated_tokens,
+        )?;
+        validate_optional_hash64(&input.expected_context_hash)?;
+        validate_optional_hash64(&input.expected_history_watermark)?;
+        if let Some(consent) = &input.history_consent
+            && (!is_hex64(&consent.context_hash)
+                || !is_hex64(&consent.history_watermark)
+                || consent.session_id.is_empty()
+                || consent.target_profile_id.is_empty()
+                || consent.target_profile_revision.is_empty()
+                || consent.target_protocol.is_empty()
+                || consent.target_base_url.is_empty()
+                || consent.target_model.is_empty()
+                || consent.store_identity.is_empty())
+        {
+            return Err(ServiceError::InvalidInput(
+                "history_consent fields or hash format are invalid",
+            ));
+        }
+
+        {
+            let mut gate = lock_gate(&self.shared);
+            if gate.shutting_down {
+                return Err(ServiceError::ShuttingDown);
+            }
+            gate.in_flight_starts += 1;
+            self.shared
+                .in_flight_watch_tx
+                .send_replace(gate.in_flight_starts + gate.in_flight_cancels);
+        }
+
+        let stripe_idx = (fnv1a64(input.session_id.as_str().as_bytes())
+            % self.shared.admission_stripes.len() as u64) as usize;
+        let stripe = Arc::clone(&self.shared.admission_stripes[stripe_idx]);
+        let shared = Arc::clone(&self.shared);
+        let registry = Arc::clone(&self.registry);
+        let stream_config = self.stream_config.clone();
+        let mut clean_input = input;
+        clean_input.request_key = key_owned;
+        let payload = conversation_turn_payload(&clean_input, budget);
+        let (result_tx, result_rx) = oneshot::channel();
+
+        tokio::spawn(async move {
+            let _guard = InFlightStartGuard {
+                shared: Arc::clone(&shared),
+            };
+            let _session_guard = stripe.lock().await;
+            let result = start_and_supervise_conversation_turn(
+                &shared,
+                &profiles,
+                &registry,
+                &stream_config,
+                budget,
+                clean_input,
+                payload,
+            )
+            .await;
+            let _ = result_tx.send(result);
+        });
+
+        result_rx.await.map_err(|_| ServiceError::Unavailable)?
+    }
+
+    pub async fn lookup_conversation_turn(
+        &self,
+        session_id: SessionId,
+        request_key: &str,
+        expected_store_identity: &str,
+    ) -> Result<Option<ConversationTurnLookup>, ServiceError> {
+        let Some(profiles) = self.profiles.as_ref() else {
+            return Err(ServiceError::Unavailable);
+        };
+        if expected_store_identity != profiles.store_key() {
+            return Err(ServiceError::StoreIdentityMismatch);
+        }
+        if request_key.trim().is_empty() || request_key.len() > MAX_REQUEST_KEY_BYTES {
+            return Err(ServiceError::InvalidInput(
+                "request_key must be 1..=128 bytes",
+            ));
+        }
+        let key = request_key.trim();
+        let Some(run) =
+            get_run_by_key_reconcile(&self.shared.store, &session_id, key, WRITE_RETRY_BUDGET)
+                .await?
+        else {
+            return Ok(None);
+        };
+        let Some(context) =
+            get_turn_context_reconcile(&self.shared.store, &run.id, WRITE_RETRY_BUDGET)
+                .await
+                .map_err(ServiceError::from)?
+        else {
+            return Ok(None);
+        };
+        let fields = parse_conversation_turn_payload(&run.request_payload)
+            .ok_or(ServiceError::Unavailable)?;
+        let max_output_tokens = if fields[3] == "none" {
+            None
+        } else {
+            let parsed = fields[3]
+                .parse::<u32>()
+                .ok()
+                .filter(|v| *v > 0)
+                .ok_or(ServiceError::Unavailable)?;
+            Some(parsed)
+        };
+        let budget = ChatContextBudget {
+            max_bytes: fields[5].parse().map_err(|_| ServiceError::Unavailable)?,
+            max_turns: fields[6].parse().map_err(|_| ServiceError::Unavailable)?,
+            max_estimated_tokens: fields[7].parse().map_err(|_| ServiceError::Unavailable)?,
+        };
+        let selection = run.selection.as_ref().ok_or(ServiceError::Unavailable)?;
+        if fields[0] != selection.profile_id
+            || fields[1] != selection.base_url
+            || fields[2].is_empty()
+            || fields[4] != run.prompt
+            || context.run_id != run.id
+            || context.meta.max_bytes != budget.max_bytes
+            || context.meta.max_turns != budget.max_turns
+            || context.meta.max_estimated_tokens != budget.max_estimated_tokens
+        {
+            return Err(ServiceError::Unavailable);
+        }
+        Ok(Some(ConversationTurnLookup {
+            run,
+            context,
+            profile_id: fields[0].clone(),
+            expected_base_url: fields[1].clone(),
+            expected_profile_revision: fields[2].clone(),
+            max_output_tokens,
+            budget,
+        }))
+    }
+
+    pub async fn get_chat_history(
+        &self,
+        session_id: SessionId,
+        offset: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<ChatHistoryPage, ServiceError> {
+        let limit = limit.unwrap_or(CHAT_HISTORY_MAX_LIMIT);
+        if limit == 0 || limit > CHAT_HISTORY_MAX_LIMIT {
+            return Err(ServiceError::InvalidInput("history limit must be 1..=10"));
+        }
+        Ok(self
+            .shared
+            .store
+            .list_chat_history(session_id, offset.unwrap_or(0), limit)
+            .await?)
     }
 
     pub async fn start_run(&self, input: StartRunInput) -> Result<(Run, bool), ServiceError> {
@@ -857,7 +1176,7 @@ async fn start_and_supervise<S: RunStore + 'static>(
             )
             .await
             {
-                shared.degraded.store(true, Ordering::SeqCst);
+                shared.degraded.trigger();
             }
             let (run, _) = shared
                 .store
@@ -884,7 +1203,7 @@ async fn start_and_supervise<S: RunStore + 'static>(
         let runner = MockRunner {
             store: Arc::clone(&shared.store),
             provider: Arc::clone(&shared.provider),
-            degraded: Arc::clone(&shared.degraded),
+            degraded: shared.degraded.clone(),
         };
         let task_shared = Arc::clone(shared);
         let task_run_id = record.run.id.clone();
@@ -921,7 +1240,7 @@ impl<S: RunStore + 'static> Drop for ActiveTaskGuard<S> {
 struct MockRunner<S: RunStore> {
     store: Arc<S>,
     provider: Arc<dyn Provider>,
-    degraded: Arc<AtomicBool>,
+    degraded: LifecycleSignal,
 }
 
 enum CompletionPlan {
@@ -1142,7 +1461,7 @@ async fn reconcile_failure<S: RunStore>(
     cancel_rx: &mut watch::Receiver<bool>,
 ) {
     if !persist_failure_retry(&runner.store, run_id, reason, WRITE_RETRY_BUDGET, cancel_rx).await {
-        runner.degraded.store(true, Ordering::SeqCst);
+        runner.degraded.trigger();
     }
 }
 
@@ -1155,7 +1474,7 @@ async fn ensure_terminal_cancel<S: RunStore>(runner: &MockRunner<S>, run_id: &Ru
     )
     .await
     {
-        runner.degraded.store(true, Ordering::SeqCst);
+        runner.degraded.trigger();
     }
 }
 
@@ -1359,6 +1678,29 @@ async fn get_run_by_key_reconcile<S: RunStore>(
     }
 }
 
+async fn get_turn_context_reconcile<S: RunStore>(
+    store: &Arc<S>,
+    run_id: &RunId,
+    budget: Duration,
+) -> Result<Option<TurnContextRecord>, StorageError> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut backoff = Duration::from_millis(RETRY_INITIAL_BACKOFF_MS);
+    loop {
+        match store.get_turn_context(run_id.clone()).await {
+            Ok(found) => return Ok(found),
+            Err(error @ (StorageError::Busy | StorageError::WriterUnavailable)) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                tokio::time::sleep(backoff.min(deadline.saturating_duration_since(now))).await;
+                backoff = next_backoff(backoff);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn start_and_supervise_profile_stream<S: RunStore + 'static>(
     shared: &Arc<ServiceShared<S>>,
     profiles: &Arc<ProfileService<S>>,
@@ -1467,7 +1809,11 @@ async fn start_and_supervise_profile_stream<S: RunStore + 'static>(
                         created: true,
                     }
                 }
-                Ok(None) | Err(_) => return Err(ServiceError::from(first_error)),
+                Ok(None) => return Err(ServiceError::from(first_error)),
+                Err(_) => {
+                    shared.degraded.trigger();
+                    return Err(ServiceError::Unavailable);
+                }
             }
         }
     };
@@ -1511,7 +1857,7 @@ async fn start_and_supervise_profile_stream<S: RunStore + 'static>(
             )
             .await
             {
-                shared.degraded.store(true, Ordering::SeqCst);
+                shared.degraded.trigger();
             }
             let (run, _) = shared
                 .store
@@ -1522,52 +1868,518 @@ async fn start_and_supervise_profile_stream<S: RunStore + 'static>(
         }
 
         if let Some((cancel_rx, dispatch_lock)) = registration_to_spawn {
-            let runner_store = Arc::clone(&shared.store);
-            let runner_degraded = Arc::clone(&shared.degraded);
-            let run_id = record.run.id.clone();
-            let task_shared = Arc::clone(shared);
-            let stream_config = stream_config.clone();
-            let mut supervisor_cancel_rx = cancel_rx.clone();
-            tokio::spawn(async move {
-                // Keep the ActiveTaskGuard in this outer task until any abnormal worker
-                // exit (including a panic before ProviderStream construction) has been
-                // reconciled or persisted to a terminal failure.
-                let _guard = ActiveTaskGuard {
-                    run_id: run_id.clone(),
-                    shared: task_shared,
-                };
-                let worker_store = Arc::clone(&runner_store);
-                let worker_degraded = Arc::clone(&runner_degraded);
-                let worker_run_id = run_id.clone();
-                let worker = tokio::spawn(async move {
-                    run_profile_stream_execution(
-                        worker_store,
-                        worker_degraded,
-                        worker_run_id,
-                        provider,
-                        request,
-                        stream_config,
-                        StreamControl {
-                            cancel_rx,
-                            dispatch_lock,
-                        },
-                    )
-                    .await;
-                });
-                if worker.await.is_err() {
-                    handle_unexpected_worker_exit(
-                        &runner_store,
-                        &runner_degraded,
-                        &run_id,
-                        &mut supervisor_cancel_rx,
-                    )
-                    .await;
-                }
-            });
+            spawn_stream_worker(
+                shared,
+                record.run.id.clone(),
+                provider,
+                request,
+                stream_config.clone(),
+                cancel_rx,
+                dispatch_lock,
+            );
         }
     }
 
     Ok((record.run, true))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_stream_worker<S: RunStore + 'static>(
+    shared: &Arc<ServiceShared<S>>,
+    run_id: RunId,
+    provider: Arc<dyn Provider>,
+    request: ModelRequest,
+    stream_config: StreamRunConfig,
+    cancel_rx: watch::Receiver<bool>,
+    dispatch_lock: Arc<Mutex<()>>,
+) {
+    let runner_store = Arc::clone(&shared.store);
+    let runner_degraded = shared.degraded.clone();
+    let task_shared = Arc::clone(shared);
+    let mut supervisor_cancel_rx = cancel_rx.clone();
+    tokio::spawn(async move {
+        let _guard = ActiveTaskGuard {
+            run_id: run_id.clone(),
+            shared: task_shared,
+        };
+        let worker_store = Arc::clone(&runner_store);
+        let worker_degraded = runner_degraded.clone();
+        let worker_run_id = run_id.clone();
+        let worker = tokio::spawn(async move {
+            run_profile_stream_execution(
+                worker_store,
+                worker_degraded,
+                worker_run_id,
+                provider,
+                request,
+                stream_config,
+                StreamControl {
+                    cancel_rx,
+                    dispatch_lock,
+                },
+            )
+            .await;
+        });
+        if worker.await.is_err() {
+            handle_unexpected_worker_exit(
+                &runner_store,
+                &runner_degraded,
+                &run_id,
+                &mut supervisor_cancel_rx,
+            )
+            .await;
+        }
+    });
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_conversation_common(
+    prompt: &str,
+    profile_id: &str,
+    expected_base_url: &str,
+    expected_profile_revision: &str,
+    expected_store_identity: &str,
+    store_key: &str,
+    max_context_bytes: Option<u64>,
+    max_context_turns: Option<u32>,
+    max_estimated_tokens: Option<u64>,
+) -> Result<ChatContextBudget, ServiceError> {
+    if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
+        return Err(ServiceError::InvalidInput(
+            "prompt must be non-empty and at most 16 KiB",
+        ));
+    }
+    validate_profile_id(profile_id).map_err(|e| ServiceError::InvalidInput(e.0))?;
+    if expected_base_url.is_empty()
+        || expected_base_url.len() > MAX_BASE_URL_BYTES
+        || expected_profile_revision.is_empty()
+        || expected_profile_revision.len() > 128
+        || expected_store_identity.is_empty()
+        || expected_store_identity.len() > 512
+    {
+        return Err(ServiceError::InvalidInput("invalid selection precondition"));
+    }
+    if expected_store_identity != store_key {
+        return Err(ServiceError::StoreIdentityMismatch);
+    }
+    let canonical_base = normalize_base_url(expected_base_url)
+        .map_err(|_| ServiceError::InvalidInput("expected_base_url is not canonical"))?;
+    if canonical_base != expected_base_url {
+        return Err(ServiceError::InvalidInput(
+            "expected_base_url is not canonical",
+        ));
+    }
+    ChatContextBudget::resolve(max_context_bytes, max_context_turns, max_estimated_tokens)
+        .map_err(ServiceError::InvalidInput)
+}
+
+fn validate_optional_hash64(value: &Option<String>) -> Result<(), ServiceError> {
+    if let Some(raw) = value
+        && (raw.len() != CHAT_HASH_HEX_LEN || !raw.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(ServiceError::InvalidInput(
+            "hash preconditions must be 64 hex characters",
+        ));
+    }
+    Ok(())
+}
+
+fn conversation_turn_payload(input: &ConversationTurnInput, budget: ChatContextBudget) -> String {
+    let mut payload = String::from("aq-chat-turn-v1|");
+    let token_limit = input
+        .max_output_tokens
+        .map_or_else(|| "none".to_owned(), |v| v.to_string());
+    let budget_fields = [
+        budget.max_bytes.to_string(),
+        budget.max_turns.to_string(),
+        budget.max_estimated_tokens.to_string(),
+    ];
+    for field in [
+        input.profile_id.as_str(),
+        input.expected_base_url.as_str(),
+        input.expected_profile_revision.as_str(),
+        token_limit.as_str(),
+        input.prompt.as_str(),
+        budget_fields[0].as_str(),
+        budget_fields[1].as_str(),
+        budget_fields[2].as_str(),
+    ] {
+        payload.push_str(&field.len().to_string());
+        payload.push(':');
+        payload.push_str(field);
+        payload.push('|');
+    }
+    payload
+}
+
+fn is_hex64(value: &str) -> bool {
+    value.len() == CHAT_HASH_HEX_LEN && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn parse_conversation_turn_payload(payload: &str) -> Option<[String; 8]> {
+    let mut rest = payload.strip_prefix("aq-chat-turn-v1|")?;
+    let mut fields = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let (len_raw, tail) = rest.split_once(':')?;
+        if len_raw.is_empty() || !len_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let len: usize = len_raw.parse().ok()?;
+        if tail.len() <= len || !tail.is_char_boundary(len) || tail.as_bytes()[len] != b'|' {
+            return None;
+        }
+        fields.push(tail[..len].to_owned());
+        rest = &tail[len + 1..];
+    }
+    if rest.is_empty() {
+        fields.try_into().ok()
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn history_consent_service_error(
+    meta: &auqaflow_core::TurnContextMeta,
+    snapshot: &auqaflow_core::ValidatedProfileSnapshot,
+    session_id: &SessionId,
+    store_identity: &str,
+    prior_destinations: Vec<RunSelection>,
+) -> ServiceError {
+    ServiceError::HistoryConsentRequired {
+        details: Box::new(HistoryConsentDetails {
+            context_hash: meta.context_hash.clone(),
+            history_watermark: meta.history_watermark.clone(),
+            session_id: session_id.as_str().to_owned(),
+            target_profile_id: snapshot.profile_id().to_owned(),
+            target_profile_revision: snapshot.revision().to_owned(),
+            target_protocol: snapshot.protocol().as_str().to_owned(),
+            target_base_url: snapshot.base_url().to_owned(),
+            target_model: snapshot.model().to_owned(),
+            store_identity: store_identity.to_owned(),
+            prior_destinations,
+        }),
+    }
+}
+
+fn consent_matches(
+    consent: &HistoryConsentInput,
+    meta: &auqaflow_core::TurnContextMeta,
+    snapshot: &auqaflow_core::ValidatedProfileSnapshot,
+    session_id: &SessionId,
+    store_identity: &str,
+) -> bool {
+    consent.confirm_share
+        && consent.context_hash == meta.context_hash
+        && consent.history_watermark == meta.history_watermark
+        && consent.session_id == session_id.as_str()
+        && consent.target_profile_id == snapshot.profile_id()
+        && consent.target_profile_revision == snapshot.revision()
+        && consent.target_protocol == snapshot.protocol().as_str()
+        && consent.target_base_url == snapshot.base_url()
+        && consent.target_model == snapshot.model()
+        && consent.store_identity == store_identity
+}
+
+async fn start_and_supervise_conversation_turn<S: RunStore + 'static>(
+    shared: &Arc<ServiceShared<S>>,
+    profiles: &Arc<ProfileService<S>>,
+    registry: &Arc<ProviderRegistry>,
+    stream_config: &StreamRunConfig,
+    budget: ChatContextBudget,
+    input: ConversationTurnInput,
+    payload: String,
+) -> Result<StartConversationTurnOutcome, ServiceError> {
+    if let Some(existing) = get_run_by_key_reconcile(
+        &shared.store,
+        &input.session_id,
+        &input.request_key,
+        WRITE_RETRY_BUDGET,
+    )
+    .await?
+    {
+        if existing.request_payload != payload {
+            return Err(ServiceError::IdempotencyConflict);
+        }
+        let context = get_turn_context_reconcile(&shared.store, &existing.id, WRITE_RETRY_BUDGET)
+            .await
+            .map_err(ServiceError::from)?
+            .ok_or(ServiceError::Unavailable)?;
+        return Ok(StartConversationTurnOutcome {
+            run: existing,
+            created: false,
+            context,
+            expected_profile_revision: input.expected_profile_revision.clone(),
+        });
+    }
+    if is_shutting_down(shared) {
+        return Err(ServiceError::ShuttingDown);
+    }
+
+    let snapshot = profiles.validated_snapshot(&input.profile_id).await?;
+    if snapshot.base_url() != input.expected_base_url {
+        return Err(ServiceError::Conflict(
+            "profile endpoint changed or does not match expected_base_url",
+        ));
+    }
+    if snapshot.revision() != input.expected_profile_revision {
+        return Err(ServiceError::Conflict(
+            "profile revision changed; reload profile and retry",
+        ));
+    }
+    if !snapshot.capabilities().streaming {
+        return Err(ServiceError::InvalidInput(
+            "profile streaming capability is disabled",
+        ));
+    }
+
+    let assembled =
+        assemble_conversation_context(&shared.store, &input.session_id, &input.prompt, budget)
+            .await?;
+
+    if input
+        .expected_context_hash
+        .as_ref()
+        .is_some_and(|expected| expected != &assembled.meta.context_hash)
+    {
+        return Err(ServiceError::Conflict(
+            "context changed since preview; review and retry",
+        ));
+    }
+    if input
+        .expected_history_watermark
+        .as_ref()
+        .is_some_and(|expected| expected != &assembled.meta.history_watermark)
+    {
+        return Err(ServiceError::Conflict(
+            "session history watermark changed; review and retry",
+        ));
+    }
+
+    let destination_changed = assembled.destination_changed(
+        snapshot.profile_id(),
+        snapshot.protocol().as_str(),
+        snapshot.model(),
+        snapshot.base_url(),
+    );
+    let requires_consent = destination_changed && !assembled.meta.included_run_ids.is_empty();
+    let store_identity = profiles.store_key();
+    if requires_consent {
+        let prior_destinations = assembled.prior_destinations();
+        match &input.history_consent {
+            Some(consent)
+                if consent_matches(
+                    consent,
+                    &assembled.meta,
+                    &snapshot,
+                    &input.session_id,
+                    store_identity,
+                ) => {}
+            _ => {
+                return Err(history_consent_service_error(
+                    &assembled.meta,
+                    &snapshot,
+                    &input.session_id,
+                    store_identity,
+                    prior_destinations,
+                ));
+            }
+        }
+    } else if let Some(consent) = &input.history_consent
+        && !consent_matches(
+            consent,
+            &assembled.meta,
+            &snapshot,
+            &input.session_id,
+            store_identity,
+        )
+    {
+        return Err(ServiceError::Conflict(
+            "supplied history consent is stale or does not match destination, session or profile revision",
+        ));
+    }
+
+    let binding = profiles.resolve_snapshot_credential(&snapshot).await?;
+    if is_shutting_down(shared) {
+        return Err(ServiceError::ShuttingDown);
+    }
+    let registry_for_build = Arc::clone(registry);
+    let provider =
+        tokio::task::spawn_blocking(move || registry_for_build.build_for_binding(&binding))
+            .await
+            .map_err(|_| ServiceError::Unavailable)?
+            .map_err(map_registry_build_error)?;
+    if is_shutting_down(shared) {
+        return Err(ServiceError::ShuttingDown);
+    }
+    if !provider.capabilities().streaming {
+        return Err(ServiceError::InvalidInput("provider streaming is disabled"));
+    }
+
+    let model = snapshot.model().to_owned();
+    let request = ModelRequest {
+        model: model.clone(),
+        messages: assembled.messages,
+        max_output_tokens: input.max_output_tokens,
+    };
+    let candidate_run_id = RunId::new(unique_id("run")).map_err(|_| ServiceError::Unavailable)?;
+    let context_record = TurnContextRecord {
+        run_id: candidate_run_id.clone(),
+        meta: assembled.meta,
+    };
+    let params = CreateTurnRunParams {
+        stream: CreateStreamRunParams {
+            run_id: candidate_run_id.clone(),
+            session_id: input.session_id.clone(),
+            request_key: input.request_key.clone(),
+            request_payload: payload.clone(),
+            prompt: input.prompt.clone(),
+            selection: RunSelection {
+                profile_id: snapshot.profile_id().to_owned(),
+                protocol: snapshot.protocol().as_str().to_owned(),
+                model,
+                base_url: snapshot.base_url().to_owned(),
+            },
+            now_ms: now_ms(),
+        },
+        context: context_record,
+    };
+
+    let candidate_context = params.context.clone();
+    let record = match shared.store.start_turn_run_record(params).await {
+        Ok(record) => record,
+        Err(error @ StorageError::HistoryChanged) | Err(error @ StorageError::ConcurrentTurn) => {
+            return Err(ServiceError::from(error));
+        }
+        Err(first_error) => {
+            let budget_time = match &first_error {
+                StorageError::Busy | StorageError::WriterUnavailable => WRITE_RETRY_BUDGET,
+                _ => Duration::from_millis(500),
+            };
+            match get_run_by_key_reconcile(
+                &shared.store,
+                &input.session_id,
+                &input.request_key,
+                budget_time,
+            )
+            .await
+            {
+                Ok(Some(existing)) => {
+                    if existing.request_payload != payload {
+                        return Err(ServiceError::IdempotencyConflict);
+                    }
+                    let created = existing.id == candidate_run_id;
+                    let context = if created {
+                        // The atomic SQL admission committed run and turn_contexts together under
+                        // this candidate run_id, so its immutable context is already known.
+                        candidate_context
+                    } else {
+                        get_turn_context_reconcile(&shared.store, &existing.id, WRITE_RETRY_BUDGET)
+                            .await
+                            .map_err(ServiceError::from)?
+                            .ok_or(ServiceError::Unavailable)?
+                    };
+                    auqaflow_core::TurnRunRecord {
+                        run: existing,
+                        created,
+                        context,
+                    }
+                }
+                Ok(None) => return Err(ServiceError::from(first_error)),
+                Err(_) => {
+                    // Commit outcome remains unconfirmed; never leave a possible admitted row
+                    // behind while reporting a healthy service or retrying dispatch.
+                    shared.degraded.trigger();
+                    return Err(ServiceError::Unavailable);
+                }
+            }
+        }
+    };
+
+    if !record.created {
+        return Ok(StartConversationTurnOutcome {
+            run: record.run,
+            created: false,
+            context: record.context,
+            expected_profile_revision: input.expected_profile_revision,
+        });
+    }
+
+    let mut registration_to_spawn = None;
+    let mut cancelled_by_shutdown = false;
+    {
+        let mut gate = lock_gate(shared);
+        if gate.shutting_down {
+            cancelled_by_shutdown = true;
+        } else if record.run.state == RunState::Queued && !gate.active.contains_key(&record.run.id)
+        {
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let dispatch_lock = Arc::new(Mutex::new(()));
+            gate.active.insert(
+                record.run.id.clone(),
+                ActiveRegistration {
+                    cancel_tx,
+                    dispatch_lock: Arc::clone(&dispatch_lock),
+                },
+            );
+            let count = gate.active.len();
+            shared.active_count.store(count, Ordering::SeqCst);
+            shared.active_watch_tx.send_replace(count);
+            registration_to_spawn = Some((cancel_rx, dispatch_lock));
+        }
+    }
+
+    if cancelled_by_shutdown {
+        if !persist_cancel_retry(
+            &shared.store,
+            &record.run.id,
+            "daemon_shutdown",
+            CANCEL_PERSIST_BUDGET,
+        )
+        .await
+        {
+            shared.degraded.trigger();
+        }
+        let (run, _) = shared
+            .store
+            .get_run_with_messages(record.run.id.clone(), 0, 1)
+            .await
+            .map_err(ServiceError::from)?;
+        return Ok(StartConversationTurnOutcome {
+            run,
+            created: true,
+            context: record.context,
+            expected_profile_revision: input.expected_profile_revision,
+        });
+    }
+
+    if let Some((cancel_rx, dispatch_lock)) = registration_to_spawn {
+        spawn_stream_worker(
+            shared,
+            record.run.id.clone(),
+            provider,
+            request,
+            stream_config.clone(),
+            cancel_rx,
+            dispatch_lock,
+        );
+    }
+
+    Ok(StartConversationTurnOutcome {
+        run: record.run,
+        created: true,
+        context: record.context,
+        expected_profile_revision: input.expected_profile_revision,
+    })
 }
 
 fn floor_char_boundary(text: &str, end: usize) -> usize {
@@ -1591,7 +2403,7 @@ struct StreamControl {
 
 async fn run_profile_stream_execution<S: RunStore + 'static>(
     store: Arc<S>,
-    degraded: Arc<AtomicBool>,
+    degraded: LifecycleSignal,
     run_id: RunId,
     provider: Arc<dyn Provider>,
     request: ModelRequest,
@@ -1602,7 +2414,7 @@ async fn run_profile_stream_execution<S: RunStore + 'static>(
         mut cancel_rx,
         dispatch_lock,
     } = control;
-    if *cancel_rx.borrow() {
+    if *cancel_rx.borrow() || degraded.is_triggered() {
         ensure_stream_cancel(&store, &run_id, &degraded).await;
         return;
     }
@@ -1624,7 +2436,7 @@ async fn run_profile_stream_execution<S: RunStore + 'static>(
     // hands its stream handle straight to the cancel-aware select loop below.
     let stream_started = {
         let _dispatch_guard = dispatch_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if *cancel_rx.borrow() {
+        if *cancel_rx.borrow() || degraded.is_triggered() {
             None
         } else {
             Some(provider.stream(request))
@@ -1862,7 +2674,7 @@ async fn drain_pending_stream<S: RunStore>(
 
 async fn drain_pending_before_finalize<S: RunStore>(
     store: &Arc<S>,
-    degraded: &Arc<AtomicBool>,
+    degraded: &LifecycleSignal,
     run_id: &RunId,
     stream: &mut auqaflow_core::ProviderStream,
     committed_offset: &mut u64,
@@ -1985,7 +2797,7 @@ async fn reconcile_batch_commit<S: RunStore>(
 
 async fn handle_unexpected_worker_exit<S: RunStore>(
     store: &Arc<S>,
-    degraded: &Arc<AtomicBool>,
+    degraded: &LifecycleSignal,
     run_id: &RunId,
     cancel_rx: &mut watch::Receiver<bool>,
 ) {
@@ -2010,14 +2822,14 @@ async fn handle_unexpected_worker_exit<S: RunStore>(
         .await
     };
     if !ok {
-        degraded.store(true, Ordering::SeqCst);
+        degraded.trigger();
     }
 }
 
 async fn begin_stream_with_retry<S: RunStore>(
     store: &Arc<S>,
     run_id: &RunId,
-    degraded: &Arc<AtomicBool>,
+    degraded: &LifecycleSignal,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + WRITE_RETRY_BUDGET;
@@ -2067,7 +2879,7 @@ async fn begin_stream_with_retry<S: RunStore>(
 
 async fn finalize_stream_with_retry<S: RunStore>(
     store: &Arc<S>,
-    degraded: &Arc<AtomicBool>,
+    degraded: &LifecycleSignal,
     mut request: StreamFinalizeRequest,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + WRITE_RETRY_BUDGET;
@@ -2090,7 +2902,7 @@ async fn finalize_stream_with_retry<S: RunStore>(
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            degraded.store(true, Ordering::SeqCst);
+            degraded.trigger();
             return false;
         }
         tokio::time::sleep(backoff.min(deadline.saturating_duration_since(now))).await;
@@ -2100,7 +2912,7 @@ async fn finalize_stream_with_retry<S: RunStore>(
 
 async fn persist_stream_storage_failure<S: RunStore>(
     store: &Arc<S>,
-    degraded: &Arc<AtomicBool>,
+    degraded: &LifecycleSignal,
     run_id: &RunId,
     reason: &str,
 ) {
@@ -2121,16 +2933,16 @@ async fn persist_stream_storage_failure<S: RunStore>(
     )
     .await;
     if !ok {
-        degraded.store(true, Ordering::SeqCst);
+        degraded.trigger();
     }
 }
 
 async fn ensure_stream_cancel<S: RunStore>(
     store: &Arc<S>,
     run_id: &RunId,
-    degraded: &Arc<AtomicBool>,
+    degraded: &LifecycleSignal,
 ) {
     if !persist_cancel_retry(store, run_id, "cancelled_by_signal", CANCEL_PERSIST_BUDGET).await {
-        degraded.store(true, Ordering::SeqCst);
+        degraded.trigger();
     }
 }

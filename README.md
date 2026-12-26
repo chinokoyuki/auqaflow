@@ -153,7 +153,7 @@ The daemon persists workspaces, sessions, runs, messages and durable events in S
 
 ### RPC methods, capabilities and event replay
 
-Protocol minor is now `1.3` (major `1` unchanged). `1.0` clients negotiate `1.0` and receive `initialize`/`health` only; `1.1` clients negotiate `1.1` with capabilities `health`, `workspace`, `session`, `run`, `events`. Protocol 1.2 adds capabilities `profile` and `credential` plus `store_identity` in `InitializeResult`. Protocol 1.3 adds capability `run_stream` and methods `run.stream_start` and `run.output` (see the AQ-006 section below). Clients negotiating 1.0–1.2 (or 1.3 clients that omit `run_stream` from requested capabilities) never receive the `run_stream` capability and `run.stream_start`/`run.output` return `METHOD_NOT_FOUND` on those connections; 1.2 profile/credential and 1.1 mock run behavior are unchanged.
+Protocol minor is now `1.4` (major `1` unchanged). `1.0` clients negotiate `1.0` and receive `initialize`/`health` only; `1.1` clients negotiate `1.1` with capabilities `health`, `workspace`, `session`, `run`, `events`. Protocol 1.2 adds capabilities `profile` and `credential` plus `store_identity` in `InitializeResult`. Protocol 1.3 adds capability `run_stream` and methods `run.stream_start` and `run.output` (see the AQ-006 section below). Protocol 1.4 adds capability `chat` and methods `chat.context_preview`, `chat.turn_start` and `chat.history` (see the AQ-007 section below). `1.3` clients receive exactly the eight 1.3 capabilities (never `chat`), and clients negotiating 1.3 without `run_stream` or 1.4 without `chat` (or below those versions) get `METHOD_NOT_FOUND` on the corresponding methods; 1.0–1.3 behavior and wire shapes are unchanged.
 
 Methods added in 1.1: `workspace.open`, `session.create`, `session.list`, `session.get`, `run.start`, `run.get`, `run.cancel`, `run.subscribe`. They use typed JSON-RPC envelopes, preserve the 1 MiB frame cap, require `initialize` first and return structured errors (`-32602` invalid params/IDs, `-32004` not found, `-32005` request-key conflict, `-32006` invalid cursor).
 
@@ -472,13 +472,93 @@ Profile-backed streaming runs execute inside the daemon's persistent run supervi
 
   - For `openai-responses` streaming runs, point the profile's `base_url` to a local loopback HTTP SSE fixture (plain HTTP is permitted only for loopback by profile validation), store a synthetic key via `credential set` (masked, piped or `--from-env` variable name), and run the same `run stream` command — the daemon verifies `expected_base_url` and `expected_profile_revision` and sends credentials only as sensitive `Authorization` to that approved endpoint. The automated offline tests covering the full matrix are `cargo test --locked -p auqaflow-application --test profile_stream_runs`, `cargo test --locked -p auqaflow-daemon --test streaming_rpc_e2e` and `cargo test --locked -p auqaflow-cli --test stream_cli_e2e`.
 
+## Multi-turn conversations and CLI chat (protocol 1.4 / AQ-007, fixture-tested)
+
+`auqaflow chat` continues a persistent session through the daemon supervisor using an explicit profile and `protocol 1.4` (`CAP_CHAT = "chat"`). The daemon assembles bounded context from durable segments and sends it with the new prompt to the selected profile's model and approved endpoint. It never sends workspace files, never falls back to another provider and never reads account environment keys. AQ-006 `run.stream_start` (1.3 single-turn) and 1.0–1.2 methods are unchanged.
+
+- Methods (negotiated 1.4 + `chat` capability + verified `expected_store_identity` required; older/missing-capability connections get `METHOD_NOT_FOUND`):
+  - `chat.context_preview` (params: `session_id`, `prompt`, `profile_id`, `expected_base_url`, `expected_profile_revision`, `expected_store_identity`, optional budget fields): read-only deterministic context preview returning `context`, `model`, `protocol`, `base_url`, `profile_id`, `profile_revision`, `destination_changed`, `requires_consent` and `prior_destinations` (<=16). Reads no vault secret, persists nothing and sends no model request.
+  - `chat.turn_start` (same fields plus `request_key`, optional `max_output_tokens`, optional `expected_context_hash` / `expected_history_watermark` and `history_consent: { confirm_share, context_hash, history_watermark, session_id, target_profile_id, target_profile_revision, target_protocol, target_base_url, target_model, store_identity }`): admits one durable turn and returns `{ run, created, context, expected_profile_revision }`. `context` on replay is the **original persisted context**, not recomputed.
+  - `chat.turn_lookup` (`session_id`, `request_key`, `expected_store_identity`): read-only exact lookup of an already-admitted turn returning `{ turn: { run, context, profile_id, expected_base_url, expected_profile_revision, max_output_tokens, max_context_bytes, max_context_turns, max_estimated_tokens } | null }` recovered from its verified persisted payload and `turn_contexts` row. Reads no vault secret and dispatches nothing.
+  - `chat.history` (`session_id`, `expected_store_identity`, optional `offset` from newest and `limit` 1..=10): bounded page of `turns` in chronological order within the page, each with `state`, `message_status` (`in_progress`/`complete`/`partial`), `finish_reason`, `stop_reason`, `usage`, `selection`, `output_bytes`, `last_event_seq`, `prompt_preview` (<=256 bytes) and optional `context`. Full text is read with bounded `run.output` pages.
+  - Typed Rust client: `DaemonClient::chat_context_preview`, `chat_turn_start`, `chat_turn_lookup`, `chat_history` (handshake requests 1.4 and checks store identity and `chat` capability locally). JSON Schema and TypeScript artifacts are generated from Rust types.
+- Context policy (`policy_version: "chat-context-v1"`):
+  - Ordering is durable insertion order (`runs.rowid`), never timestamp ties. Only profile-backed stream turns (`selection` + `run_streams` row) that finished `state=succeeded`, `message_status=complete` and `finish_reason="stop"` qualify as complete pairs. Partial, failed, cancelled, interrupted, in-progress and `max_tokens` turns stay visible and replayable with status/usage but are excluded from model context by default; their reasons are `max_tokens`, `incomplete`, `cancelled`, `interrupted`, `failed`, `partial`, `in_progress`. Legacy synchronous `run.start` mock runs and pre-V4 rows without stream metadata are excluded as `legacy_mock` (local mock outputs never silently become remote context).
+  - Each included pair is the exact original user prompt followed by its **full** assistant text read from `run_stream_segments` (works above the 32 KiB inline threshold; never from `result_text`), followed by the current prompt once, oldest pair first. Messages are never trimmed or summarized.
+  - Budget defaults and hard limits: `max_context_bytes` default 131,072 (allowed 1,024..=524,288, hard max 512 KiB); `max_context_turns` default 32 (allowed 1..=128); `max_estimated_tokens` default 32,768 (allowed 256..=131,072) using explicit estimate `ceil(utf8_bytes / 4)` per message. Current prompt reserves budget first; a prompt that alone exceeds budget (or normal prompt rules) is rejected with `-32602` before any model work. Candidate scan window is bounded to `clamp(4 * max_turns, 64, 512)` latest runs and reads byte lengths/metadata only until selected pairs are fetched (selected text total <= `max_bytes`).
+  - Selection keeps a contiguous newest chronological suffix of complete eligible pairs: walking newest-to-oldest, once an eligible pair does not fit remaining bytes, turn count or token estimate (`budget_bytes` / `budget_turns` / `budget_tokens` reason), all older eligible pairs are excluded too. Incomplete/cancelled/legacy pairs never break that suffix and keep their own omission labels. Chosen pairs are emitted oldest-to-newest. Persisted `context` exposes `included_run_ids`, ordered `included_message_ids` (user,assistant per pair), `history_watermark` (SHA-256 over session run count/max rowid/active count and scanned run state/bytes/seq), `context_hash` (SHA-256 over exact model input messages), `history_bytes`, `estimated_tokens`, `total_input_bytes`, `session_total_runs`, `scanned_runs`, `omitted_total` (`session_total_runs - included_count`), sorted `omitted_by_reason` (includes `scan_window` count for older runs outside the scan window) and `omitted_sample` (<=32 items). Sum of `omitted_by_reason` equals `omitted_total`.
+- Consent and preconditions (enforced in backend for all RPC callers, before vault resolution or provider build):
+  - Same `(profile_id, protocol, model, base_url)` as every included pair needs no destination consent (a revision-only edit such as timeout still requires current `expected_profile_revision` match; switching protocol `mock` -> `openai-responses` on the same profile/model/endpoint does require consent).
+  - If any included pair's bound `(profile_id, protocol, model, base_url)` differs from the selected profile/protocol/model/endpoint, `requires_consent` is true and admission requires `history_consent` bound to the exact destination profile ID and revision, protocol, canonical `target_base_url`, `target_model`, verified `store_identity`, `session_id`, `history_watermark` and `context_hash` (plus `confirm_share: true`). Consent for one profile is rejected on another profile even when endpoint, model and history match. Missing or mismatched consent returns `-32008` (`HISTORY_CONSENT_REQUIRED`) with `data` carrying all of those target fields plus `prior_destinations`, and **no vault read, provider construction or model request** occurs. Supplied stale consent or mismatched `expected_context_hash`/`expected_history_watermark` returns `-32005` conflict (fail closed).
+  - Ambiguous admission errors (e.g. commit succeeded before `Busy`) reconcile by `request_key`; when the committed row belongs to this candidate `run_id`, its immutable context from the same atomic transaction is used directly without an unprotected post-commit read. If commit reconciliation itself stays unconfirmed, the service atomically closes run admission under the lifecycle gate and enters degraded controlled recovery: it wakes both active-watch subscribers and the dedicated `lifecycle_recovery_watch` channel (which daemon `run_until` selects on alongside `active_runs_rx`), signals cancellation and drains admitted work, reconciles durable non-terminal rows via `recover_interrupted` while retaining the writer and store lock, and prevents late worker dispatch via `dispatch_lock` — without relying on open-client idle timeouts or model redispatch.
+  - Idempotency payload covers caller intent `(profile_id, expected_base_url, expected_profile_revision, max_output_tokens, prompt, resolved budget)` — not consent tokens or computed context hashes. Identical retries return the original run and its persisted context before context/history or profile/vault lookup even after later turns, profile edit, profile deletion or daemon restart; changed intent on the same key returns conflict. Only the durably admitted creator dispatches one model request.
+- Session serialization and legacy one-turn interaction:
+  - Conversational admissions serialize per session via fixed 64 striped async mutexes (hashed by `session_id`) held by a lifecycle-owned task tracked by `in_flight_starts`. A dropped initiating client never releases the reservation early or abandons an admitted run; independent sessions progress concurrently; errors and daemon restarts release reservations cleanly (startup `recover_interrupted` turns non-terminal admitted runs to `interrupted` once with partial text kept and no redispatch).
+  - Admission commits in ONE `IMMEDIATE` SQLite transaction (`start_turn_run`) that checks idempotency first, rejects when another non-terminal run is active in the session (`concurrent turn active in session`, `-32005`), re-verifies `history_watermark` (stale -> `-32005` and full rollback) and inserts run, user/assistant rows, `run_streams`, `run.queued` event and immutable `turn_contexts` metadata atomically.
+  - Legacy 1.3 `run.stream_start` and 1.1 `run.start` admission rules are unchanged: an active legacy run blocks `chat.turn_start` with concurrent-turn conflict; a legacy run starting concurrently with chat admission is caught by the active-run/watermark checks. A legacy run started *after* a chat turn was admitted can run concurrently without altering that chat turn's immutable `ModelRequest` or context metadata; its partial/complete output is filtered by the normal eligibility rules for later turns.
+  - Chat turns reuse AQ-006 supervision, cancellation (`run.cancel` or Ctrl-C/Ctrl-Break), partial/MaxTokens mapping, worker panic reconciliation, shutdown drain and store-lock ownership semantics unchanged.
+- Migration V5: additive `turn_contexts` table only (FK to `runs` with `ON DELETE CASCADE`); existing V1–V4 tables/columns and rows are preserved.
+
+### CLI `chat` usage and Windows commands
+
+Flags: `--session-id <id>` OR `--workspace-id <id>` (opens a new session in that workspace; prints `session_id` first), required `--profile-id`, optional `--prompt <text>` (one-shot mode), `--request-key <key>` (requires `--prompt`), `--max-output-tokens`, `--max-context-bytes`, `--max-context-turns`, `--max-estimated-tokens`, `--expected-base-url` / `--expected-revision` (optional pair of original selection preconditions), `--yes-history`, `--no-restore`, `--json`, and standard connection flags.
+
+- Startup prints the session ID then restores the latest history page (up to 10 turns via `chat.history`) with explicit status labels (`complete`, `partial: max_tokens`, `partial: cancelled`, etc.) and assistant text via bounded `run.output` pages (display cap 32 KiB per turn with a pointer to full `run output`).
+- Interactive stdin is read on a dedicated OS thread into a bounded channel. Slash commands: `/exit` or `/quit` (clean exit `0`), `/profile <id>` (switch profile for subsequent turns with fresh revision lookup), `/help`. EOF or Ctrl-C/Ctrl-Break at an idle prompt exits cleanly (`0`) without hanging on stdin. During a turn, Ctrl-C/Ctrl-Break cancels only the current turn via the control connection, drains to terminal on a reconnected subscription connection without duplicating output, and returns to the next prompt; interactive orderly exit returns `0` even after partial/cancelled turns. In `--prompt` mode exit is `0` only for complete `succeeded` and `6` for partial/cancelled/other terminal states (`3` for RPC rejection, `5` for store mismatch).
+- Fresh turns preview and display model/endpoint and bounded included/omitted context to stderr (or NDJSON `context` line in `--json`), then submit with `expected_context_hash` + `expected_history_watermark`. Cross-destination turns ask for `y`/`yes` confirmation naming the target profile ID, model and endpoint unless `--yes-history` was passed; declining sends nothing and creates no run (`consent_declined` NDJSON line in `--json`).
+- Exact replay is lookup-first: before fetching the current profile or computing a new preview, the CLI calls `chat.turn_lookup` by `(session_id, request_key)`. If found, it submits `chat.turn_start` directly with the original `expected_base_url` / `expected_profile_revision` and persisted context (no current profile lookup, no new history, no consent prompt), renders the **original admitted `context`**, and verifies the full original intent on the backend (`prompt`, profile, budgets, `max_output_tokens`, original revision/base_url, session/store and key). Identical retries therefore succeed after subsequent turns, cross-destination history, profile edit, profile deletion and daemon restart; changed intent or fresh missing/stale selections fail with RPC conflict/not-found (`3`).
+- On interrupted submission RPC the CLI does not blindly resubmit the model request: it reconnects on the configured store/endpoint routing and uses `chat.turn_lookup` plus verified idempotent lookup to resume watching. During transport recovery the request always carries the captured attempted `expected_base_url`/`expected_profile_revision` from the original submission (never replaced by a competing run's lookup values), so a key now bound to different preconditions returns `-32005` conflict instead of a false success; manual recovery instructions include the original attempted selection flags, prompt, budgets and non-default `--endpoint`/`--data-dir` routing. On watch interruption it recovers the terminal snapshot via `run.get` or prints exact `run watch` / `run output` commands with the `run_id`. Both `run_id` and `request_key` are printed per turn so a second process can run `run watch --run-id <id>`, `run output --run-id <id>` or `run cancel --run-id <id>`.
+
+Reproducible local PowerShell demo with a synthetic `mock` profile (real supervisor, SQLite, event replay and context assembly; no HTTP server, no credential and no external network):
+
+```powershell
+cargo build --workspace --locked
+$bin = ".\target\debug\auqaflow.exe"
+$data = Join-Path $env:TEMP "auqaflow-aq007-chat-demo"
+$common = @("--data-dir", $data, "--idle-grace-ms", "60000")
+$ws = (& $bin workspace open --path (Get-Location).Path @common | ConvertFrom-Json).workspace_id
+$profFile = Join-Path $env:TEMP "aq007-mock-chat-profile.json"
+'{"format":"auqaflow.profile/1","id":"local-mock-chat","protocol":"mock","base_url":"http://127.0.0.1:19490","model":"mock-model","timeout_ms":30000,"capabilities":{"streaming":true,"usage":true}}' | Set-Content -Path $profFile -Encoding UTF8
+& $bin profile import --file $profFile @common
+
+# Option A: interactive typed loop (try two prompts, Ctrl-C during a turn, /exit; or reopen by --session-id):
+& $bin chat --workspace-id $ws --profile-id "local-mock-chat" @common
+# Note the printed session_id to resume in a new window:
+& $bin chat --session-id "<session_id>" --profile-id "local-mock-chat" @common
+
+# Option B: PowerShell 7 piped two-turn UTF-8 input with NDJSON output:
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$inFile = Join-Path $env:TEMP "aq007-chat-input.txt"
+$outFile = Join-Path $env:TEMP "aq007-chat-output.jsonl"
+[System.IO.File]::WriteAllText($inFile, "第一轮 hello`n第二轮 world`n/exit`n", $utf8NoBom)
+& {
+    $OutputEncoding = $utf8NoBom
+    Get-Content -LiteralPath $inFile -Encoding utf8 | & $bin chat --workspace-id $ws --profile-id "local-mock-chat" --json @common | Set-Content -LiteralPath $outFile -Encoding utf8NoBOM
+}
+# Inspect `context.included_run_ids` of the second turn (contains turn 1's run_id) and terminal usage/status.
+```
+
+For a real `openai-responses` profile, import the profile with `base_url` pointing to an approved endpoint (loopback HTTP only for local fixtures), store a synthetic key with `credential set` (masked console, `--from-env VAR` or stdin — never on command line), and run the same `chat` commands. On profile switch (`/profile <id>` or new CLI `--profile-id`), the CLI/backend require explicit consent before reusing included history on the new model/endpoint.
+
+M2 exit demonstration (two turns, cancel third after visible delta, client exit + daemon restart, reopen and continue fourth, second client observation, Responses HTTP payload checks and canary scan) is automated in:
+
+```powershell
+# Real CLI + daemon processes over Windows named pipes, synthetic providers and loopback Responses HTTP fixtures:
+cargo test --locked --offline -p auqaflow-cli --test chat_cli_e2e
+cargo test --locked --offline -p auqaflow-daemon --test chat_rpc_e2e
+# Context policy, budget, consent, concurrency, idempotency and fault recovery at application/storage/core layers:
+cargo test --locked --offline -p auqaflow-application --test chat_conversation
+cargo test --locked --offline -p auqaflow-storage --test chat_store
+cargo test --locked --offline -p auqaflow-core context::
+```
+
 ## Workspace layout
 
 - `crates/core` (`auqaflow-core`): domain message/response and provider-profile types (`profile` module with URL/model/timeout validation and immutable `ValidatedProfileSnapshot`), `Provider` (sync `complete` and async `stream` with bounded `ProviderStream` over Tokio channels), `CredentialStore` (set/resolve/clear) and `RunStore` ports; no HTTP client, SQLite, UI or Windows dependencies.
 - `crates/application` (`auqaflow-application`): run orchestration, profile use cases and vault/DB binding coordination (`profiles` module with `ProfileService` and failure-injectable `InMemoryCredentialVault`), and synthetic test fixtures (`fixtures` module).
 - `crates/providers` (`auqaflow-providers`): deterministic offline `MockProvider` (sync + streaming), fixture-tested `OpenAiResponsesProvider` over reqwest/rustls with incremental SSE decoding, and `ProviderRegistry` / `ProviderAdapterFactory` registration and capability boundary (rejects duplicate protocol registrations and never falls back to mock for unimplemented adapters).
-- `crates/storage` (`auqaflow-storage`): SQLite adapter (bundled rusqlite, WAL, foreign keys, migrations v1..=v4 covering sanitized `provider_profiles`, credential reference metadata and streaming run segments) with supervised bounded single-writer thread and exclusive store lock.
-- `crates/protocol` (`auqaflow-protocol`): portable JSON-RPC 2.0 envelopes, 1 MiB little-endian framing, version/capability negotiation (`1.0`, `1.1`, `1.2`, `1.3`, store identity field) and schema/TypeScript export (no Windows APIs).
+- `crates/storage` (`auqaflow-storage`): SQLite adapter (bundled rusqlite, WAL, foreign keys, migrations v1..=v5 covering sanitized `provider_profiles`, credential reference metadata, streaming run segments and admitted conversation context metadata) with supervised bounded single-writer thread and exclusive store lock.
+- `crates/protocol` (`auqaflow-protocol`): portable JSON-RPC 2.0 envelopes, 1 MiB little-endian framing, version/capability negotiation (`1.0`, `1.1`, `1.2`, `1.3`, `1.4`, store identity field) and schema/TypeScript export (no Windows APIs).
 - `crates/platform` (`auqaflow-platform`): Windows named pipes with logon-SID DACL and peer verification, volume/FileId `store_identity`, Windows Credential Manager vault adapter (`WindowsCredentialVault`), masked console input and detached process spawning.
 - `crates/client` (`auqaflow-client`): RPC connection with request-id correlation, peer checks, store-identity handshake verification before credential calls and typed profile/credential methods.
 - `apps/daemon` (`auqaflowd`): local RPC daemon process and lifecycle runner wiring `RunService` and `ProfileService` with the Windows vault (or injected test vault).
@@ -640,7 +720,7 @@ daemon 使用 SQLite（`rusqlite`，内置 bundled SQLite）持久化工作区�
 
 #### RPC 方法、能力与事件重放
 
-协议次版本现为 `1.3`（主版本仍为 `1`）。`1.0` 客户端协商到 `1.0`（仅 `health`）；`1.1` 客户端协商到 `1.1`（`health`、`workspace`、`session`、`run`、`events`）；1.2 增加 `profile`、`credential` 能力与 `store_identity` 字段；1.3 新增 `run_stream` 能力与 `run.stream_start`、`run.output` 两个方法（见下方 AQ-006 章节）。协商到 1.0–1.2 的连接、或 1.3 请求 `capabilities` 中未包含 `run_stream` 的连接都不会收到 `run_stream` 能力，调用这两个方法返回 `METHOD_NOT_FOUND`；1.0–1.2 既有行为不变。
+协议次版本现为 `1.4`（主版本仍为 `1`）。`1.0` 客户端协商到 `1.0`（仅 `health`）；`1.1` 客户端协商到 `1.1`（`health`、`workspace`、`session`、`run`、`events`）；1.2 增加 `profile`、`credential` 能力与 `store_identity` 字段；1.3 新增 `run_stream` 能力与 `run.stream_start`、`run.output` 两个方法（见下方 AQ-006 章节）；1.4 新增 `chat` 能力与 `chat.context_preview`、`chat.turn_start`、`chat.history` 三个方法（见下方 AQ-007 章节）。`1.3` 连接只获得原有 8 个能力（不含 `chat`）；版本不足或请求 `capabilities` 未包含对应能力的连接调用相应方法返回 `METHOD_NOT_FOUND`；1.0–1.3 既有行为与线上字段不变。
 
 1.1 新增方法：`workspace.open`、`session.create`、`session.list`、`session.get`、`run.start`、`run.get`、`run.cancel`、`run.subscribe`。均使用带类型的 JSON-RPC 信封、保持 1 MiB 帧上限、要求先 `initialize`，并返回结构化错误（`-32602` 参数或 ID 非法、`-32004` 不存在、`-32005` 请求键冲突、`-32006` 游标非法）。
 
@@ -912,13 +992,89 @@ cargo run --locked --offline -p auqaflow-protocol --bin export-protocol-types --
 
   - 对 `openai-responses` 流式运行，把 profile 的 `base_url` 指向本机回环 HTTP SSE fixture（profile 校验仅允许回环 HTTP），用 `credential set`（掩码、管道或 `--from-env` 变量名）写入合成密钥后执行相同 `run stream` 命令——daemon 会核对 `expected_base_url` 与 `expected_profile_revision`，并仅把凭据作为敏感 `Authorization` 头发往批准端点。覆盖完整矩阵的离线自动化测试命令：`cargo test --locked -p auqaflow-application --test profile_stream_runs`、`cargo test --locked -p auqaflow-daemon --test streaming_rpc_e2e`、`cargo test --locked -p auqaflow-cli --test stream_cli_e2e`。
 
+### 多轮会话与 CLI `chat`（协议 1.4 / AQ-007，fixture-tested）
+
+`auqaflow chat` 通过 daemon 监督器在持久会话中按显式选择的 profile 继续多轮对话，协商使用协议 `1.4` 的 `chat` 能力。daemon 从持久分段组装有界上下文并与新 prompt 一起发往所选 profile 绑定的模型与已批准端点；绝不发送工作区文件、绝不回退到其他 provider、绝不读取环境变量中的账号密钥。AQ-006 的 `run.stream_start`（1.3 单轮）和 1.0–1.2 方法保持不变。
+
+- 方法（均需已协商 1.4 + `chat` 能力并核验 `expected_store_identity`；版本或能力不符返回 `METHOD_NOT_FOUND`）：
+  - `chat.context_preview`：只读预览确定性上下文，返回 `context`、`model`、`protocol`、`base_url`、`profile_id`、`profile_revision`、`destination_changed`、`requires_consent` 和去重后的 `prior_destinations`（<=16），不读 vault 密钥、不落库、不发模型请求。
+  - `chat.turn_start`：参数为预览字段加 `request_key`、可选 `max_output_tokens`、可选 `expected_context_hash` / `expected_history_watermark` 和 `history_consent { confirm_share, context_hash, history_watermark, session_id, target_profile_id, target_profile_revision, target_protocol, target_base_url, target_model, store_identity }`；返回 `{ run, created, context, expected_profile_revision }`，重放时 `context` 是**当初持久化的原始上下文**，不会按当前历史重算。
+  - `chat.turn_lookup`：只读参数 `session_id`、`request_key`、`expected_store_identity`，从已核验持久负载和 `turn_contexts` 行返回已准入轮 `{ turn: { run, context, profile_id, expected_base_url, expected_profile_revision, max_output_tokens, max_context_bytes, max_context_turns, max_estimated_tokens } | null }`，不读 vault、不派发请求。
+  - `chat.history`：参数 `session_id`、`expected_store_identity`、可选 `offset`（从最新往旧偏移）与 `limit`（1..=10，默认 10）；返回页内按时间升序排列的 `turns`（含 `state`、`message_status`、`finish_reason`、`stop_reason`、`usage`、`selection`、`output_bytes`、`last_event_seq`、`prompt_preview`（<=256 B）和可选 `context`），全文经 `run.output` 有界分页读取。
+  - typed Rust client：`DaemonClient::chat_context_preview`、`chat_turn_start`、`chat_turn_lookup`、`chat_history`（握手请求 1.4 并在本地核验 store identity 与 `chat` 能力）。JSON Schema 与 TypeScript 由 Rust 类型生成。
+- 上下文策略（`policy_version = "chat-context-v1"`）：
+  - 顺序按持久插入序号 `runs.rowid`（不依赖 `created_at_ms` 时间戳并列）。只有带 `selection` 和 `run_streams` 行、且终态为 `state=succeeded`、`message_status=complete`、`finish_reason="stop"` 的 profile-backed 运行才作为完整轮入选。partial、failed、cancelled、interrupted、in-progress 与 `max_tokens` 轮保留原文、状态和 usage 供查看回放，但默认不进入模型上下文（原因分别为 `partial`、`failed`、`cancelled`、`interrupted`、`in_progress`、`max_tokens` 等）；无流式元数据的旧 `run.start` mock 或迁移前旧行归为 `legacy_mock` 排除（本地 mock 旧输出不会静默进入远程上下文）。绑定 profile 的完整 `mock` 协议运行可入选，但跨目的地分享仍受下方授权约束。
+  - 每个入选对由原始 user prompt 和从 `run_stream_segments` 拼接出的**完整** assistant 文本组成（超过 32 KiB 内联上限同样完整读取，不用 `result_text`），多对按时间先后排列后末尾追加当前 user prompt **恰好一次**；绝不截断或摘要替换消息文本。
+  - 预算默认值与硬上限：`max_context_bytes` 默认 131,072（允许 1,024..=524,288，硬上限 512 KiB）；`max_context_turns` 默认 32（1..=128）；`max_estimated_tokens` 默认 32,768（256..=131,072），估算公式为每条消息 `ceil(utf8字节数 / 4)`（明确的启发式估计，非 tokenizer）。当前 prompt 先占预算，单独超过预算或违反普通 prompt 规则即以 `-32602` 拒绝，在任何模型工作前失败。候选窗口只取最近 `clamp(4 * max_turns, 64, 512)` 条 run 的元数据/字节数，仅对入选对读取文本（总文本 <= `max_bytes`）。
+  - 选择保留完整合格对的时间顺序连续后缀：从最新往最老遍历，一旦某个合格对放不下剩余字节/轮数/token 估计（标记 `budget_bytes`/`budget_turns`/`budget_tokens`），所有更老的合格对也一并排除；不完整/取消/legacy 对不打断该连续后缀且保留各自略过原因标签，最终入选对按时间升序输出。持久 `context` 含 `included_run_ids`、按序 `included_message_ids`（每对 user/assistant）、`history_watermark`（SHA-256，覆盖会话 run 总数/最大 rowid/活跃数与扫描窗口内 run 状态字节序号指纹）、`context_hash`（SHA-256，覆盖精确模型输入消息序列）、字节/token 统计、`session_total_runs`（新轮落库前的会话 run 数）、`scanned_runs`、`omitted_total`（`session_total_runs - 入选轮数`）、按原因计数的 `omitted_by_reason`（窗口外更老未扫描 run 计入 `scan_window`）及 `omitted_sample`（<=32 条）。`omitted_by_reason` 计数之和等于 `omitted_total`，`入选轮数 + omitted_total == session_total_runs`。
+- 授权与前置条件（后端强制执行，对直接 RPC 调用同样生效，且在解析 vault 凭据和构建 provider **之前**）：
+  - 所有入选对的 `(profile_id, protocol, model, base_url)` 与新目标完全一致时无需目的地切换授权（仅改 timeout 等 revision 变化时仍要求 `expected_profile_revision` 匹配当前 profile；同 profile/model/endpoint 下把协议从 `mock` 切到 `openai-responses` 也需要授权）。
+  - 任一入选对的 `(profile_id, protocol, model, base_url)` 与新目标不同则 `requires_consent = true`，必须携带绑定精确目标 profile ID 与 revision、`target_protocol`、规范化 `target_base_url`、`target_model`、已核验 `store_identity`、`session_id`、`history_watermark` 和 `context_hash`（且 `confirm_share: true`）的 `history_consent`；即便 endpoint、model 和文本相同，B 的授权也不能用于 C。缺失或不符返回 `-32008`（`HISTORY_CONSENT_REQUIRED`），`data` 中带回全部上述目标字段和 `prior_destinations`，且**不读 vault、不构建 provider、不发任何模型请求**。过期或不符的 `history_consent`（即使非强制时提供）以及不匹配的 `expected_context_hash`/`expected_history_watermark` 返回 `-32005` 冲突（fail closed）。
+  - 提交结果歧义（例如实际已提交后返回 `Busy`）按 `request_key` 对账；若已提交行属于本次候选 `run_id`，直接使用同一原子事务提交的不可变 context，不在 worker 注册前做无保护的 context 读取。若提交结果始终无法确认，则在生命周期门内原子关闭准入并进入 degraded 受控恢复：同时唤醒 active watch 订阅者与专用 `lifecycle_recovery_watch`（daemon `run_until` 同时 select 两者），发送取消并排空已准入活动，在持有 writer 与 store 锁的前提下用 `recover_interrupted` 对账持久非终态记录，并在 `dispatch_lock` 下阻断晚派发，不依赖打开连接上的空闲超时或模型重发。
+  - 幂等负载只比较调用方意图（`profile_id`、规范化端点、期望 revision、`max_output_tokens`、prompt、解析后的预算），不含授权令牌或上下文 hash。相同重试在计算历史或查 profile/vault **之前**直接返回原 run 和当初持久化的 `context`——即使之后已有新轮、profile 被编辑/删除或 daemon 重启过；同 key 不同负载返回冲突。只有持久化创建者派发一次模型请求。
+- 会话串行准入与并发旧单轮策略：
+  - 会话准入在固定 64 条按 `session_id` 哈希分条的 async 互斥锁上串行，由计入 `in_flight_starts` 的生命周期自有任务持有（只覆盖准入，流式执行前释放）。发起方客户端断连不会提前释放锁或遗弃已受理 run；独立会话可并发推进；出错或 daemon 重启一致释放锁（启动时 `recover_interrupted` 把非终态已准入轮恰好一次恢复为 `interrupted`、保留部分输出且不重发请求）。
+  - SQL `start_turn_run` 在**同一个 `IMMEDIATE` 事务**内依次做：幂等键优先匹配（同负载直接返回已有 run 与原始 context）、拒绝会话内存在非终态 run（`concurrent turn active in session` -> `-32005`）、重算并比对 `history_watermark`（变化 -> `-32005` 整体回滚）、原子插入 run、user/assistant 消息行、`run_streams`、`run.queued` 事件与不可变 `turn_contexts` 行后提交。
+  - 既有 1.3 `run.stream_start` 与 1.1 `run.start` 准入规则不变：会话里已活跃的旧单轮 run 会让 `chat.turn_start` 返回并发冲突；上下文读取期间新插入/变化的旧 run 由 watermark/活跃检查拦截。在 chat 轮已持久准入之后新发起的旧单轮可按原语义并发执行，但改不了该 chat 轮已经固定的 `ModelRequest.messages` 和上下文元数据；它们的后续或部分输出只按上述资格规则供更后轮次参考。
+  - 多轮轮次直接复用 AQ-006 的 `spawn_stream_worker` 监督执行、取消门禁与 `dispatch_lock`、分段落盘、partial/MaxTokens 映射、worker panic 对账与关停排空/存储锁保持语义。
+- 迁移 V5：仅新增 `turn_contexts` 表（外键关联 `runs` 并 `ON DELETE CASCADE`），不修改 V1–V4 表结构和已有数据。
+
+#### `chat` CLI 用法与 Windows 命令
+
+参数：`--session-id <id>` 或 `--workspace-id <id>`（二选一；后者在该工作区新建会话并首先打印 `session_id`）、必填 `--profile-id`、可选 `--prompt`（单次模式）、`--request-key`（需配合 `--prompt`）、`--max-output-tokens`、三个预算参数、成对出现的 `--expected-base-url` / `--expected-revision`（原始选择前置条件）、`--yes-history`、`--no-restore`、`--json` 及通用连接参数。
+
+- 启动先打印会话 ID，再用 `chat.history` 有界分页恢复最近一页历史（最多 10 轮），明确标出 `complete`、`partial: max_tokens`、`partial: cancelled` 等状态，并经 `run.output` 有界分页显示文本（每轮显示上限 32 KiB，超出提示用 `run output` 读全文）。`--no-restore` 跳过显示。
+- 交互输入由独立 OS 线程读入有界通道。支持命令 `/exit`（或 `/quit`，退出码 0）、`/profile <id>`（切换后续轮使用的 profile 并重新读取 revision）、`/help`。空闲提示符处 EOF 或 Ctrl-C/Ctrl-Break 干净退出（0），不会因等待 stdin 线程而挂起。轮次进行中 Ctrl-C/Ctrl-Break 只取消当前轮（控制连接发取消，重连新订阅连接从游标继续，不重复字节），随后回到下一轮输入；交互模式遇部分/取消轮仍继续，干净退出码为 `0`。`--prompt` 单次模式仅完整 `succeeded` 返回 `0`，其余部分/终态返回 `6`（RPC 拒绝 `3`、store 不符 `5`）。
+- 新轮先预览并在 stderr（`--json` 时为 `context` NDJSON 行）显示目标 model/endpoint 与有界入选/略过上下文，再带 `expected_context_hash` 与 `expected_history_watermark` 提交。跨目的地分享时交互提示会写明目标 profile ID、model 和 endpoint，并询问 `y`/`yes`（除非显式传了 `--yes-history`）；拒绝则不发送、不建 run（输出 `consent_declined` 行）。
+- 精确重放采用查找优先：在查询当前 profile 或重算 preview 之前，CLI 先按 `(session_id, request_key)` 调用 `chat.turn_lookup`。命中时直接携带原始 `expected_base_url`/`expected_profile_revision` 调用 `chat.turn_start`，不查当前 profile、不重算历史、不弹授权提示，展示**原始准入 context**，并由后端核验完整原始意图（prompt、profile、预算、`max_output_tokens`、原 revision/端点、会话/store 与 key）。因此后续新轮、跨目的地历史、profile 编辑/删除和 daemon 重启后原命令均可精确重放；变更意图或全新失效选择返回 RPC 冲突/不存在（退出码 `3`）。
+- 提交 RPC 中断时 CLI **不盲目重发模型请求**：按配置中的 store/endpoint 路由重连，通过 `chat.turn_lookup` 与已核验幂等提交确认已准入 run 并恢复观看。传输中断恢复始终携带本次提交捕获的原始 `expected_base_url`/`expected_profile_revision`（绝不用竞争 run 的查找结果替换已知原值），因此同 key 已被不同前置条件占用时返回 `-32005` 冲突而非误报成功；找不到匹配记录或核验失败时打印包含原始选择参数、prompt、预算及非默认 `--endpoint`/`--data-dir` 的手工恢复命令。观看中断时若 run 已终态则用 `run.get` 快照补齐终态摘要，否则打印精确的 `run watch --run-id ...` / `run output --run-id ...` 命令。
+
+可直接运行的本地 PowerShell 演示（合成 `mock` profile，走真实监督器/SQLite/事件与上下文组装，无需 HTTP 服务和密钥）：
+
+```powershell
+cargo build --workspace --locked
+$bin = ".\target\debug\auqaflow.exe"
+$data = Join-Path $env:TEMP "auqaflow-aq007-chat-demo"
+$common = @("--data-dir", $data, "--idle-grace-ms", "60000")
+$ws = (& $bin workspace open --path (Get-Location).Path @common | ConvertFrom-Json).workspace_id
+$profFile = Join-Path $env:TEMP "aq007-mock-chat-profile.json"
+'{"format":"auqaflow.profile/1","id":"local-mock-chat","protocol":"mock","base_url":"http://127.0.0.1:19490","model":"mock-model","timeout_ms":30000,"capabilities":{"streaming":true,"usage":true}}' | Set-Content -Path $profFile -Encoding UTF8
+& $bin profile import --file $profFile @common
+
+# 交互式输入两轮后 /exit（也可先记下 session_id 后新开窗口用 --session-id 恢复）：
+& $bin chat --workspace-id $ws --profile-id "local-mock-chat" @common
+
+# PowerShell 7 非交互 UTF-8 输入文件与 NDJSON 输出：
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$inFile = Join-Path $env:TEMP "aq007-chat-input.txt"
+$outFile = Join-Path $env:TEMP "aq007-chat-output.jsonl"
+[System.IO.File]::WriteAllText($inFile, "第一轮 hello`n第二轮 world`n/exit`n", $utf8NoBom)
+& {
+    $OutputEncoding = $utf8NoBom
+    Get-Content -LiteralPath $inFile -Encoding utf8 | & $bin chat --workspace-id $ws --profile-id "local-mock-chat" --json @common | Set-Content -LiteralPath $outFile -Encoding utf8NoBOM
+}
+# 第二轮 `context.included_run_ids` 包含第一轮 run_id，mock 的 input_tokens 也会随上下文增长。
+```
+
+若使用真实 `openai-responses` profile，把 `base_url` 指向已批准端点（本地验证仅允许回环 HTTP fixture），用 `credential set`（掩码、`--from-env` 变量名或 stdin，绝不写进命令行）保存合成密钥后运行相同 `chat` 命令。切换 profile/model/endpoint 时 CLI 与后端都会先要求历史共享确认。
+
+M2 退出场景（两轮对话、第三轮可见增量后取消、客户端退出并重启 daemon、重开恢复后继续第四轮、第二客户端独立观测、Responses HTTP 报文角色校验与 canary 扫描）已由以下离线测试自动化覆盖：
+
+```powershell
+cargo test --locked --offline -p auqaflow-cli --test chat_cli_e2e
+cargo test --locked --offline -p auqaflow-daemon --test chat_rpc_e2e
+cargo test --locked --offline -p auqaflow-application --test chat_conversation
+cargo test --locked --offline -p auqaflow-storage --test chat_store
+cargo test --locked --offline -p auqaflow-core context::
+```
+
 ### 目录结构
 
 - `crates/core`（`auqaflow-core`）：消息与响应领域类型、provider profile 模型（`profile` 模块含 URL/模型/超时校验与不可变 `ValidatedProfileSnapshot`），以及 `Provider`（同步 `complete` 与基于 Tokio 有界通道的异步 `ProviderStream`）、`CredentialStore`（set/resolve/clear）和 `RunStore` 端口；不含 HTTP 客户端、SQLite、UI 或 Windows API。
 - `crates/application`（`auqaflow-application`）：运行编排与 profile 用例和 vault/DB 绑定协调（`profiles` 模块含 `ProfileService` 与可注入故障的 `InMemoryCredentialVault`），以及合成测试 fixture（`fixtures` 模块）。
 - `crates/providers`（`auqaflow-providers`）：确定性离线 `MockProvider`（同步与流式）、基于 reqwest/rustls 且仅经 fixture 测试的 `OpenAiResponsesProvider` 与增量 SSE 解码，以及 `ProviderRegistry` / `ProviderAdapterFactory` 注册与能力分派边界（拒绝重复协议注册，未实现适配器绝不回退到 mock）。
-- `crates/storage`（`auqaflow-storage`）：SQLite 适配器（bundled rusqlite、WAL、外键、迁移 v1..=v4：profile/凭据引用元数据与流式运行段表），含受监督的有界单写线程与 store 独占锁。
-- `crates/protocol`（`auqaflow-protocol`）：跨平台 JSON-RPC 2.0 信封、1 MiB 小端分帧、版本与 capability 协商（1.0/1.1/1.2/1.3 与 store identity 字段）及 Schema/TypeScript 导出（不含 Windows API）。
+- `crates/storage`（`auqaflow-storage`）：SQLite 适配器（bundled rusqlite、WAL、外键、迁移 v1..=v5：profile/凭据引用元数据、流式运行段表与多轮上下文准入元数据），含受监督的有界单写线程与 store 独占锁。
+- `crates/protocol`（`auqaflow-protocol`）：跨平台 JSON-RPC 2.0 信封、1 MiB 小端分帧、版本与 capability 协商（1.0/1.1/1.2/1.3/1.4 与 store identity 字段）及 Schema/TypeScript 导出（不含 Windows API）。
 - `crates/platform`（`auqaflow-platform`）：带 logon SID DACL 的 Windows 命名管道与进程对端校验、基于卷序列号/FileId 的 `store_identity`、Windows 凭据管理器适配器（`WindowsCredentialVault`）、控制台掩码输入与分离进程启动。
 - `crates/client`（`auqaflow-client`）：带请求 ID 关联、对端校验、凭据调用前 store identity 握手核验及 profile/credential 类型化方法的 RPC 客户端。
 - `apps/daemon`（`auqaflowd`）：本地 RPC daemon 进程与生命周期循环，将 `RunService` 与 `ProfileService` 接入 Windows vault（或测试注入 vault）。

@@ -6,9 +6,11 @@ use std::time::Duration;
 use auqaflow_client::{ClientError, ClientOptions, DaemonClient, default_daemon_path};
 use auqaflow_platform::{is_stdin_console, read_masked_line};
 use auqaflow_protocol::{
-    CredentialClearParams, CredentialSetParams, ModelCapabilitiesPatch, ProfileDeleteParams,
-    ProfileImportParams, ProfileListParams, ProfileUpdateParams, RunCancelParams, RunGetParams,
-    RunInfo, RunOutputParams, RunStartParams, RunStateWire, RunStreamStartParams,
+    ChatContextInfo, ChatContextPreviewParams, ChatContextPreviewResult, ChatHistoryParams,
+    ChatTurnLookupParams, ChatTurnStartParams, CredentialClearParams, CredentialSetParams,
+    HISTORY_CONSENT_REQUIRED, HistoryConsentParams, ModelCapabilitiesPatch, ProfileDeleteParams,
+    ProfileImportParams, ProfileInfo, ProfileListParams, ProfileUpdateParams, RunCancelParams,
+    RunGetParams, RunInfo, RunOutputParams, RunStartParams, RunStateWire, RunStreamStartParams,
     RunSubscribeParams, RunSubscribeResult, SessionCreateParams, SessionGetParams,
     SessionListParams, WorkspaceOpenParams,
 };
@@ -47,6 +49,8 @@ enum Command {
         #[command(subcommand)]
         action: CredentialAction,
     },
+    /// Interactive multi-turn conversation using an explicit session and profile (protocol 1.4).
+    Chat(ChatArgs),
 }
 
 #[derive(Debug, Args, Clone)]
@@ -162,6 +166,53 @@ struct RunStreamArgs {
     after_seq: Option<u64>,
     #[arg(long)]
     no_wait: bool,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    conn: ConnArgs,
+}
+
+#[derive(Debug, Args)]
+struct ChatArgs {
+    /// Existing session ID to continue (mutually exclusive with --workspace-id).
+    #[arg(long, conflicts_with = "workspace_id")]
+    session_id: Option<String>,
+    /// Open a new session in this workspace (mutually exclusive with --session-id).
+    #[arg(long, conflicts_with = "session_id")]
+    workspace_id: Option<String>,
+    /// Explicit provider profile ID; never defaulted from environment.
+    #[arg(long)]
+    profile_id: String,
+    /// Send one prompt and exit (otherwise read prompts line-by-line from stdin).
+    #[arg(long)]
+    prompt: Option<String>,
+    /// Stable request key for idempotent one-shot --prompt retries.
+    #[arg(long, requires = "prompt")]
+    request_key: Option<String>,
+    #[arg(long)]
+    max_output_tokens: Option<u32>,
+    #[arg(long)]
+    max_context_bytes: Option<u64>,
+    #[arg(long)]
+    max_context_turns: Option<u32>,
+    #[arg(long)]
+    max_estimated_tokens: Option<u64>,
+    /// Original canonical profile endpoint for exact idempotent replay (requires --expected-revision).
+    #[arg(long, requires = "expected_revision")]
+    expected_base_url: Option<String>,
+    /// Original profile revision for exact idempotent replay (requires --expected-base-url).
+    #[arg(
+        long,
+        alias = "expected-profile-revision",
+        requires = "expected_base_url"
+    )]
+    expected_revision: Option<String>,
+    /// Explicitly authorize sharing selected prior history when destination changed.
+    #[arg(long)]
+    yes_history: bool,
+    /// Skip displaying restored history on startup (session still verified).
+    #[arg(long)]
+    no_restore: bool,
     #[arg(long)]
     json: bool,
     #[command(flatten)]
@@ -378,6 +429,7 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Health(args) => run_health(args).await,
+        Command::Chat(args) => run_chat_command(args).await,
         Command::Workspace { action } => match action {
             WorkspaceAction::Open(args) => {
                 let conn = args.conn.clone();
@@ -1260,4 +1312,1199 @@ fn emit_terminal_summary(run: &RunInfo, json_lines: bool) -> Result<ExitCode, Cl
         ExitCode::from(EXIT_RUN_NOT_SUCCEEDED)
     };
     Ok(code)
+}
+
+#[derive(Clone)]
+struct ChatTurnConfig {
+    options: ClientOptions,
+    session_id: String,
+    profile_id: String,
+    prompt: String,
+    request_key: String,
+    max_output_tokens: Option<u32>,
+    max_context_bytes: Option<u64>,
+    max_context_turns: Option<u32>,
+    max_estimated_tokens: Option<u64>,
+    expected_base_url: Option<String>,
+    expected_revision: Option<String>,
+    yes_history: bool,
+    json: bool,
+}
+
+fn chat_now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+fn chat_request_key(counter: u64) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let extra = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!(
+        "chat-{}-{}-{counter}-{extra}",
+        std::process::id(),
+        chat_now_ms()
+    )
+}
+
+type ChatStdinReceiver = tokio::sync::mpsc::Receiver<std::io::Result<String>>;
+
+fn spawn_chat_stdin_reader() -> ChatStdinReceiver {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<String>>(16);
+    std::thread::Builder::new()
+        .name("auqaflow-chat-stdin".to_owned())
+        .spawn(move || {
+            use std::io::BufRead as _;
+            let stdin = std::io::stdin();
+            let mut locked = stdin.lock();
+            loop {
+                let mut line = String::new();
+                match locked.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        while line.ends_with('\n') || line.ends_with('\r') {
+                            line.pop();
+                        }
+                        if tx.blocking_send(Ok(line)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.blocking_send(Err(error));
+                        return;
+                    }
+                }
+            }
+        })
+        .ok();
+    rx
+}
+
+async fn next_chat_stdin_line(
+    lines: &mut ChatStdinReceiver,
+) -> Result<Option<String>, ClientError> {
+    tokio::select! {
+        result = lines.recv() => match result {
+            Some(Ok(line)) => Ok(Some(line)),
+            Some(Err(error)) => Err(ClientError::Io(error)),
+            None => Ok(None),
+        },
+        _ = interrupt_signal() => Ok(None),
+    }
+}
+
+async fn fetch_profile_by_id(
+    client: &mut DaemonClient,
+    profile_id: &str,
+) -> Result<Option<ProfileInfo>, ClientError> {
+    let expected_store_identity = client.expected_store_identity().to_owned();
+    let list = client
+        .profile_list(ProfileListParams {
+            limit: Some(1),
+            id: Some(profile_id.to_owned()),
+            expected_store_identity,
+        })
+        .await?;
+    Ok(list.profiles.into_iter().next())
+}
+
+fn history_status_label(turn: &auqaflow_protocol::ChatTurnSummaryInfo) -> String {
+    match (turn.message_status.as_str(), turn.finish_reason.as_deref()) {
+        ("complete", _) => "complete".to_owned(),
+        ("in_progress", _) => "in_progress".to_owned(),
+        ("partial", Some("max_tokens")) => "partial: max_tokens (token limit)".to_owned(),
+        ("partial", Some(fr)) => format!("partial: {fr}"),
+        _ => format!("partial: {}", turn.state.as_str()),
+    }
+}
+
+async fn load_history_display_text(
+    client: &mut DaemonClient,
+    run_id: &str,
+    is_profile_stream: bool,
+) -> Result<(String, bool), ClientError> {
+    if is_profile_stream {
+        let mut text = String::new();
+        let mut after = 0u64;
+        let mut truncated = false;
+        for _ in 0..2 {
+            let page = client
+                .run_output(RunOutputParams {
+                    run_id: run_id.to_owned(),
+                    after_byte: Some(after),
+                    max_bytes: Some(16 * 1024),
+                })
+                .await?;
+            text.push_str(&page.text);
+            after = page.next_byte;
+            truncated = page.has_more;
+            if !page.has_more {
+                break;
+            }
+        }
+        return Ok((text, truncated));
+    }
+    let detail = client
+        .run_get(RunGetParams {
+            run_id: run_id.to_owned(),
+            messages_offset: None,
+        })
+        .await?;
+    let raw = detail.run.result_text.unwrap_or_else(|| {
+        detail
+            .messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("")
+    });
+    let mut end = raw.len().min(32 * 1024);
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok((raw[..end].to_owned(), raw.len() > end))
+}
+
+async fn restore_chat_history(
+    client: &mut DaemonClient,
+    session_id: &str,
+    no_restore: bool,
+    json_mode: bool,
+) -> Result<(), ClientError> {
+    let expected_store_identity = client.expected_store_identity().to_owned();
+    let page = client
+        .chat_history(ChatHistoryParams {
+            session_id: session_id.to_owned(),
+            expected_store_identity,
+            offset: Some(0),
+            limit: Some(10),
+        })
+        .await?;
+    if no_restore {
+        return Ok(());
+    }
+
+    if json_mode {
+        println!(
+            "{}",
+            json!({
+                "kind": "history_page",
+                "session_id": session_id,
+                "has_more": page.has_more,
+                "next_offset": page.next_offset,
+            })
+        );
+    }
+
+    for turn in &page.turns {
+        let (text, display_truncated) =
+            load_history_display_text(client, &turn.run_id, turn.selection.is_some()).await?;
+        let label = history_status_label(turn);
+        if json_mode {
+            println!(
+                "{}",
+                json!({
+                    "kind": "history_turn",
+                    "session_id": session_id,
+                    "run_id": turn.run_id,
+                    "state": turn.state,
+                    "message_status": turn.message_status,
+                    "status_label": label,
+                    "finish_reason": turn.finish_reason,
+                    "stop_reason": turn.stop_reason,
+                    "usage": turn.usage,
+                    "selection": turn.selection,
+                    "context": turn.context,
+                    "prompt_preview": turn.prompt_preview,
+                    "display_text": text,
+                    "display_truncated": display_truncated,
+                })
+            );
+        } else {
+            println!(
+                "[history] run={} [{}] user: {}",
+                turn.run_id, label, turn.prompt_preview
+            );
+            if !text.is_empty() {
+                println!("{text}");
+            }
+            if display_truncated {
+                println!(
+                    "... [display truncated; full text: auqaflow run output --run-id {}]",
+                    turn.run_id
+                );
+            }
+            println!();
+        }
+    }
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
+async fn run_chat_command(args: ChatArgs) -> ExitCode {
+    if args.session_id.is_none() && args.workspace_id.is_none() {
+        eprintln!("auqaflow chat: provide --session-id or --workspace-id");
+        return ExitCode::from(2);
+    }
+    if args.session_id.is_some() && args.workspace_id.is_some() {
+        eprintln!("auqaflow chat: --session-id conflicts with --workspace-id");
+        return ExitCode::from(2);
+    }
+
+    let options = options_for(&args.conn);
+    let mut control = match DaemonClient::connect_or_start(&options).await {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("auqaflow chat: {error}");
+            return ExitCode::from(exit_code_for(&error));
+        }
+    };
+    if !control.store_identity_verified() {
+        let error = ClientError::StoreIdentityMismatch {
+            expected: control.expected_store_identity().to_owned(),
+            actual: control.initialize.store_identity.clone(),
+        };
+        eprintln!("auqaflow chat: {error}");
+        return ExitCode::from(exit_code_for(&error));
+    }
+    if !control.initialize.capabilities.iter().any(|c| c == "chat") {
+        eprintln!(
+            "auqaflow chat: daemon did not negotiate protocol 1.4 chat capability (negotiated {}.{})",
+            control.initialize.protocol_version.major, control.initialize.protocol_version.minor
+        );
+        return ExitCode::from(1);
+    }
+
+    let session_id = if let Some(workspace_id) = args.workspace_id {
+        match control
+            .session_create(SessionCreateParams {
+                workspace_id,
+                title: Some("chat".to_owned()),
+            })
+            .await
+        {
+            Ok(s) => s.session_id,
+            Err(error) => {
+                eprintln!("auqaflow chat: {error}");
+                return ExitCode::from(exit_code_for(&error));
+            }
+        }
+    } else {
+        args.session_id.clone().unwrap()
+    };
+
+    if args.json {
+        println!("{}", json!({ "kind": "session", "session_id": session_id }));
+        let _ = std::io::stdout().flush();
+    } else {
+        eprintln!(
+            "auqaflow chat: session_id={} profile_id={} (type /exit to quit, /profile <id> to switch profile)",
+            session_id, args.profile_id
+        );
+    }
+
+    if let Err(error) =
+        restore_chat_history(&mut control, &session_id, args.no_restore, args.json).await
+    {
+        eprintln!("auqaflow chat: {error}");
+        return ExitCode::from(exit_code_for(&error));
+    }
+
+    let mut lines = spawn_chat_stdin_reader();
+
+    if let Some(prompt) = args.prompt {
+        let config = ChatTurnConfig {
+            options,
+            session_id,
+            profile_id: args.profile_id,
+            prompt,
+            request_key: args.request_key.unwrap_or_else(|| chat_request_key(0)),
+            max_output_tokens: args.max_output_tokens,
+            max_context_bytes: args.max_context_bytes,
+            max_context_turns: args.max_context_turns,
+            max_estimated_tokens: args.max_estimated_tokens,
+            expected_base_url: args.expected_base_url.clone(),
+            expected_revision: args.expected_revision.clone(),
+            yes_history: args.yes_history,
+            json: args.json,
+        };
+        return match run_chat_turn(&mut control, &mut lines, &config).await {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("auqaflow chat: {error}");
+                ExitCode::from(exit_code_for(&error))
+            }
+        };
+    }
+
+    let mut active_profile = args.profile_id;
+    let mut turn_counter = 0u64;
+    loop {
+        let prompt_label = if is_stdin_console() { Some("> ") } else { None };
+        if let Some(label) = prompt_label {
+            eprint!("{label}");
+            let _ = std::io::stderr().flush();
+        }
+        let line = match next_chat_stdin_line(&mut lines).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(error) => {
+                eprintln!("auqaflow chat: {error}");
+                return ExitCode::from(exit_code_for(&error));
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/exit" || trimmed == "/quit" {
+            break;
+        }
+        if trimmed == "/help" {
+            eprintln!("commands: /exit, /quit, /profile <id>; otherwise type a user prompt");
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/profile") {
+            let id = rest.trim();
+            if id.is_empty() {
+                eprintln!("auqaflow chat: usage /profile <profile_id>");
+                continue;
+            }
+            match fetch_profile_by_id(&mut control, id).await {
+                Ok(Some(p)) => {
+                    active_profile = p.id.clone();
+                    eprintln!(
+                        "auqaflow chat: switched profile to {} (model={} endpoint={})",
+                        p.id, p.model, p.base_url
+                    );
+                }
+                Ok(None) => eprintln!("auqaflow chat: profile '{id}' was not found"),
+                Err(error) => eprintln!("auqaflow chat: {error}"),
+            }
+            continue;
+        }
+        if trimmed.starts_with('/') {
+            eprintln!("auqaflow chat: unknown command '{trimmed}'; try /help");
+            continue;
+        }
+
+        turn_counter += 1;
+        let config = ChatTurnConfig {
+            options: options.clone(),
+            session_id: session_id.clone(),
+            profile_id: active_profile.clone(),
+            prompt: line,
+            request_key: chat_request_key(turn_counter),
+            max_output_tokens: args.max_output_tokens,
+            max_context_bytes: args.max_context_bytes,
+            max_context_turns: args.max_context_turns,
+            max_estimated_tokens: args.max_estimated_tokens,
+            expected_base_url: None,
+            expected_revision: None,
+            yes_history: args.yes_history,
+            json: args.json,
+        };
+        match run_chat_turn(&mut control, &mut lines, &config).await {
+            Ok(_) => continue,
+            Err(ClientError::Rpc(error)) => {
+                eprintln!(
+                    "auqaflow chat: turn rejected (rpc {}): {}",
+                    error.code, error.message
+                );
+                continue;
+            }
+            Err(error) => {
+                eprintln!("auqaflow chat: {error}");
+                return ExitCode::from(exit_code_for(&error));
+            }
+        }
+    }
+
+    eprintln!("auqaflow chat: exited cleanly; resume with --session-id {session_id}");
+    ExitCode::SUCCESS
+}
+
+fn emit_chat_started(
+    config: &ChatTurnConfig,
+    run_id: &str,
+    created: bool,
+    model: &str,
+    base_url: &str,
+) {
+    if config.json {
+        println!(
+            "{}",
+            json!({
+                "kind": "turn_started",
+                "session_id": config.session_id,
+                "run_id": run_id,
+                "request_key": config.request_key,
+                "created": created,
+                "model": model,
+                "base_url": base_url,
+            })
+        );
+        let _ = std::io::stdout().flush();
+    } else {
+        eprintln!(
+            "auqaflow chat: run_id={} request_key={} created={} (other process: auqaflow run watch --run-id {} --after-seq 0)",
+            run_id, config.request_key, created, run_id
+        );
+    }
+}
+
+struct ContextSummaryMeta<'a> {
+    profile_id: &'a str,
+    model: &'a str,
+    base_url: &'a str,
+    destination_changed: bool,
+    requires_consent: bool,
+    replayed: bool,
+}
+
+fn emit_context_summary(
+    config: &ChatTurnConfig,
+    meta: ContextSummaryMeta<'_>,
+    context: &ChatContextInfo,
+) {
+    if config.json {
+        println!(
+            "{}",
+            json!({
+                "kind": "context",
+                "model": meta.model,
+                "base_url": meta.base_url,
+                "profile_id": meta.profile_id,
+                "destination_changed": meta.destination_changed,
+                "requires_consent": meta.requires_consent,
+                "replayed": meta.replayed,
+                "context": context,
+            })
+        );
+        let _ = std::io::stdout().flush();
+    } else {
+        let reason_counts: Vec<String> = context
+            .omitted_by_reason
+            .iter()
+            .map(|c| format!("{}={}", c.reason, c.count))
+            .collect();
+        eprintln!(
+            "auqaflow chat: context profile={} model={} endpoint={} replayed={} included_turns={} included_runs={:?} omitted={} ({}) history_bytes={} total_input_bytes={} estimated_tokens={} context_hash={}",
+            meta.profile_id,
+            meta.model,
+            meta.base_url,
+            meta.replayed,
+            context.included_run_ids.len(),
+            context.included_run_ids,
+            context.omitted_total,
+            reason_counts.join(", "),
+            context.history_bytes,
+            context.total_input_bytes,
+            context.estimated_tokens,
+            context.context_hash
+        );
+    }
+}
+
+fn consent_for_preview(
+    preview: &ChatContextPreviewResult,
+    session_id: &str,
+    store_identity: &str,
+) -> HistoryConsentParams {
+    HistoryConsentParams {
+        confirm_share: true,
+        context_hash: preview.context.context_hash.clone(),
+        history_watermark: preview.context.history_watermark.clone(),
+        session_id: session_id.to_owned(),
+        target_profile_id: preview.profile_id.clone(),
+        target_profile_revision: preview.profile_revision.clone(),
+        target_protocol: preview.protocol.clone(),
+        target_base_url: preview.base_url.clone(),
+        target_model: preview.model.clone(),
+        store_identity: store_identity.to_owned(),
+    }
+}
+
+async fn watch_started_chat_run(
+    control: &mut DaemonClient,
+    config: &ChatTurnConfig,
+    run_id: String,
+    created: bool,
+    model: &str,
+    base_url: &str,
+) -> Result<ExitCode, ClientError> {
+    emit_chat_started(config, &run_id, created, model, base_url);
+    match watch_stream_events(control, &config.options, run_id, 0, config.json).await {
+        Ok(code) => Ok(code),
+        Err(error) => recover_after_watch_error(control, config, error).await,
+    }
+}
+
+async fn run_chat_turn(
+    control: &mut DaemonClient,
+    lines: &mut ChatStdinReceiver,
+    config: &ChatTurnConfig,
+) -> Result<ExitCode, ClientError> {
+    let expected_store_identity = control.expected_store_identity().to_owned();
+    let existing = control
+        .chat_turn_lookup(ChatTurnLookupParams {
+            session_id: config.session_id.clone(),
+            request_key: config.request_key.clone(),
+            expected_store_identity: expected_store_identity.clone(),
+        })
+        .await?
+        .turn;
+
+    if let Some(info) = existing {
+        let expected_base_url = config
+            .expected_base_url
+            .clone()
+            .unwrap_or_else(|| info.expected_base_url.clone());
+        let expected_revision = config
+            .expected_revision
+            .clone()
+            .unwrap_or_else(|| info.expected_profile_revision.clone());
+        let started = control
+            .chat_turn_start(ChatTurnStartParams {
+                session_id: config.session_id.clone(),
+                request_key: config.request_key.clone(),
+                prompt: config.prompt.clone(),
+                profile_id: config.profile_id.clone(),
+                expected_base_url: expected_base_url.clone(),
+                expected_profile_revision: expected_revision.clone(),
+                expected_store_identity: expected_store_identity.clone(),
+                max_output_tokens: config.max_output_tokens,
+                max_context_bytes: config.max_context_bytes,
+                max_context_turns: config.max_context_turns,
+                max_estimated_tokens: config.max_estimated_tokens,
+                expected_context_hash: None,
+                expected_history_watermark: None,
+                history_consent: None,
+            })
+            .await?;
+        let (model, base_url) = started
+            .run
+            .selection
+            .as_ref()
+            .map(|s| (s.model.clone(), s.base_url.clone()))
+            .unwrap_or_else(|| (String::new(), expected_base_url.clone()));
+        emit_context_summary(
+            config,
+            ContextSummaryMeta {
+                profile_id: &config.profile_id,
+                model: &model,
+                base_url: &base_url,
+                destination_changed: false,
+                requires_consent: false,
+                replayed: true,
+            },
+            &started.context,
+        );
+        let mut recovery_config = config.clone();
+        recovery_config.expected_base_url = Some(expected_base_url);
+        recovery_config.expected_revision = Some(expected_revision);
+        return watch_started_chat_run(
+            control,
+            &recovery_config,
+            started.run.run_id,
+            started.created,
+            &model,
+            &base_url,
+        )
+        .await;
+    }
+
+    for attempt in 0..2 {
+        let profile = fetch_profile_by_id(control, &config.profile_id).await?;
+        let (expected_base_url, expected_revision) =
+            match (&config.expected_base_url, &config.expected_revision) {
+                (Some(base), Some(rev)) => (base.clone(), rev.clone()),
+                _ => match profile {
+                    Some(profile) => (profile.base_url, profile.revision),
+                    // Profile is absent locally; send canonical placeholder preconditions so the
+                    // backend performs the authoritative lookup and returns -32004 (exit 3).
+                    None => ("http://127.0.0.1:9".to_owned(), "missing".to_owned()),
+                },
+            };
+        let preview = control
+            .chat_context_preview(ChatContextPreviewParams {
+                session_id: config.session_id.clone(),
+                prompt: config.prompt.clone(),
+                profile_id: config.profile_id.clone(),
+                expected_base_url: expected_base_url.clone(),
+                expected_profile_revision: expected_revision.clone(),
+                expected_store_identity: expected_store_identity.clone(),
+                max_context_bytes: config.max_context_bytes,
+                max_context_turns: config.max_context_turns,
+                max_estimated_tokens: config.max_estimated_tokens,
+            })
+            .await?;
+
+        emit_context_summary(
+            config,
+            ContextSummaryMeta {
+                profile_id: &preview.profile_id,
+                model: &preview.model,
+                base_url: &preview.base_url,
+                destination_changed: preview.destination_changed,
+                requires_consent: preview.requires_consent,
+                replayed: false,
+            },
+            &preview.context,
+        );
+
+        let model = preview.model.clone();
+        let base_url = preview.base_url.clone();
+        let context_hash = preview.context.context_hash.clone();
+        let history_watermark = preview.context.history_watermark.clone();
+        let included_count = preview.context.included_run_ids.len();
+
+        let history_consent = if preview.requires_consent {
+            if config.yes_history {
+                Some(consent_for_preview(
+                    &preview,
+                    &config.session_id,
+                    &expected_store_identity,
+                ))
+            } else {
+                eprint!(
+                    "auqaflow chat: share {} prior turn(s) with profile '{}' (model={} endpoint={})? Type 'y' to confirm [y/N]: ",
+                    included_count, preview.profile_id, model, base_url
+                );
+                let _ = std::io::stderr().flush();
+                let answer = next_chat_stdin_line(lines).await?;
+                let confirmed = answer.as_deref().is_some_and(|s| {
+                    s.trim().eq_ignore_ascii_case("y") || s.trim().eq_ignore_ascii_case("yes")
+                });
+                if confirmed {
+                    Some(consent_for_preview(
+                        &preview,
+                        &config.session_id,
+                        &expected_store_identity,
+                    ))
+                } else {
+                    if config.json {
+                        println!(
+                            "{}",
+                            json!({ "kind": "consent_declined", "reason": "user_declined" })
+                        );
+                        let _ = std::io::stdout().flush();
+                    } else {
+                        eprintln!(
+                            "auqaflow chat: history consent declined; turn was not sent and no model request was made"
+                        );
+                    }
+                    return Ok(ExitCode::from(EXIT_RUN_NOT_SUCCEEDED));
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut recovery_config = config.clone();
+        recovery_config.expected_base_url = Some(expected_base_url.clone());
+        recovery_config.expected_revision = Some(expected_revision.clone());
+
+        let start_result = control
+            .chat_turn_start(ChatTurnStartParams {
+                session_id: config.session_id.clone(),
+                request_key: config.request_key.clone(),
+                prompt: config.prompt.clone(),
+                profile_id: config.profile_id.clone(),
+                expected_base_url,
+                expected_profile_revision: expected_revision,
+                expected_store_identity: expected_store_identity.clone(),
+                max_output_tokens: config.max_output_tokens,
+                max_context_bytes: config.max_context_bytes,
+                max_context_turns: config.max_context_turns,
+                max_estimated_tokens: config.max_estimated_tokens,
+                expected_context_hash: Some(context_hash),
+                expected_history_watermark: Some(history_watermark),
+                history_consent,
+            })
+            .await;
+
+        match start_result {
+            Ok(started) => {
+                return watch_started_chat_run(
+                    control,
+                    &recovery_config,
+                    started.run.run_id,
+                    started.created,
+                    &model,
+                    &base_url,
+                )
+                .await;
+            }
+            Err(ClientError::Rpc(error)) if error.code == HISTORY_CONSENT_REQUIRED => {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(ClientError::Rpc(error));
+            }
+            Err(error @ ClientError::Rpc(_)) => return Err(error),
+            Err(other) => {
+                eprintln!(
+                    "auqaflow chat: submission interrupted ({other}); checking admitted request key without resubmitting"
+                );
+                return recover_interrupted_submit(control, &recovery_config, other).await;
+            }
+        }
+    }
+
+    Err(ClientError::InvalidConfiguration(
+        "conversation submission failed after bounded consent retry".to_owned(),
+    ))
+}
+
+async fn recover_interrupted_submit(
+    control: &mut DaemonClient,
+    config: &ChatTurnConfig,
+    original_error: ClientError,
+) -> Result<ExitCode, ClientError> {
+    let mut fresh = match DaemonClient::connect_or_start(&config.options).await {
+        Ok(client) => client,
+        Err(reconnect_error) => {
+            print_manual_recovery(config);
+            return Err(reconnect_error);
+        }
+    };
+
+    let lookup = fresh
+        .chat_turn_lookup(ChatTurnLookupParams {
+            session_id: config.session_id.clone(),
+            request_key: config.request_key.clone(),
+            expected_store_identity: fresh.expected_store_identity().to_owned(),
+        })
+        .await;
+    if let Ok(result) = lookup
+        && let Some(info) = result.turn
+    {
+        // Never replace known attempted selection preconditions with a competing run's values.
+        // Deliberate replay supplies original flags or falls back to lookup values in run_chat_turn.
+        let base_url = config
+            .expected_base_url
+            .clone()
+            .unwrap_or_else(|| info.expected_base_url.clone());
+        let rev = config
+            .expected_revision
+            .clone()
+            .unwrap_or_else(|| info.expected_profile_revision.clone());
+        let start = fresh
+            .chat_turn_start(ChatTurnStartParams {
+                session_id: config.session_id.clone(),
+                request_key: config.request_key.clone(),
+                prompt: config.prompt.clone(),
+                profile_id: config.profile_id.clone(),
+                expected_base_url: base_url.clone(),
+                expected_profile_revision: rev.clone(),
+                expected_store_identity: fresh.expected_store_identity().to_owned(),
+                max_output_tokens: config.max_output_tokens,
+                max_context_bytes: config.max_context_bytes,
+                max_context_turns: config.max_context_turns,
+                max_estimated_tokens: config.max_estimated_tokens,
+                expected_context_hash: None,
+                expected_history_watermark: None,
+                history_consent: None,
+            })
+            .await;
+        match start {
+            Ok(started) => {
+                eprintln!(
+                    "auqaflow chat: verified admitted run {} by request_key {}; resuming watch (no model resubmission)",
+                    started.run.run_id, config.request_key
+                );
+                *control = fresh;
+                let (model, sel_base) = started
+                    .run
+                    .selection
+                    .as_ref()
+                    .map(|s| (s.model.clone(), s.base_url.clone()))
+                    .unwrap_or_else(|| (String::new(), base_url));
+                emit_context_summary(
+                    config,
+                    ContextSummaryMeta {
+                        profile_id: &config.profile_id,
+                        model: &model,
+                        base_url: &sel_base,
+                        destination_changed: false,
+                        requires_consent: false,
+                        replayed: true,
+                    },
+                    &started.context,
+                );
+                return watch_started_chat_run(
+                    control,
+                    config,
+                    started.run.run_id,
+                    started.created,
+                    &model,
+                    &sel_base,
+                )
+                .await;
+            }
+            Err(error) => {
+                eprintln!(
+                    "auqaflow chat: admitted request_key matched but exact intent verification failed: {error}"
+                );
+                print_manual_recovery(config);
+                return Err(error);
+            }
+        }
+    }
+
+    eprintln!(
+        "auqaflow chat: original submission error was {original_error}; admitted run not found by exact lookup"
+    );
+    print_manual_recovery(config);
+    Err(ClientError::InvalidConfiguration(
+        "conversation submission outcome unknown; automatic resubmission suppressed".to_owned(),
+    ))
+}
+
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn print_manual_recovery(config: &ChatTurnConfig) {
+    let mut route = format!("--endpoint {}", ps_quote(&config.options.endpoint));
+    if let Some(dir) = &config.options.data_dir {
+        route.push_str(&format!(" --data-dir {}", ps_quote(&dir.to_string_lossy())));
+    }
+    let mut selection = String::new();
+    if let Some(base) = &config.expected_base_url {
+        selection.push_str(&format!(" --expected-base-url {}", ps_quote(base)));
+    }
+    if let Some(rev) = &config.expected_revision {
+        selection.push_str(&format!(" --expected-revision {}", ps_quote(rev)));
+    }
+    if let Some(max_out) = config.max_output_tokens {
+        selection.push_str(&format!(" --max-output-tokens {max_out}"));
+    }
+    if let Some(v) = config.max_context_bytes {
+        selection.push_str(&format!(" --max-context-bytes {v}"));
+    }
+    if let Some(v) = config.max_context_turns {
+        selection.push_str(&format!(" --max-context-turns {v}"));
+    }
+    if let Some(v) = config.max_estimated_tokens {
+        selection.push_str(&format!(" --max-estimated-tokens {v}"));
+    }
+    eprintln!(
+        "auqaflow chat: inspect with `auqaflow session get --session-id {} {}` and `auqaflow run output --run-id <run_id> {}`. If truly not admitted, retry manually with identical command: `auqaflow chat --session-id {} --profile-id {} --prompt {} --request-key {}{} {}` (backend idempotency prevents duplicate runs).",
+        ps_quote(&config.session_id),
+        route,
+        route,
+        ps_quote(&config.session_id),
+        ps_quote(&config.profile_id),
+        ps_quote(&config.prompt),
+        ps_quote(&config.request_key),
+        selection,
+        route
+    );
+}
+
+async fn recover_after_watch_error(
+    control: &mut DaemonClient,
+    config: &ChatTurnConfig,
+    watch_error: ClientError,
+) -> Result<ExitCode, ClientError> {
+    let run_id = find_run_id_for_key(control, config).await;
+    if let Ok(mut fresh) = DaemonClient::connect_or_start(&config.options).await
+        && let Some(id) = run_id.clone()
+        && let Ok(detail) = fresh
+            .run_get(RunGetParams {
+                run_id: id.clone(),
+                messages_offset: None,
+            })
+            .await
+        && state_is_terminal(detail.run.state)
+    {
+        eprintln!(
+            "auqaflow chat: watch interrupted; recovered terminal snapshot from durable store (full text via `auqaflow run output --run-id {id}`)"
+        );
+        *control = fresh;
+        return emit_terminal_summary(&detail.run, config.json);
+    }
+    if let Some(id) = run_id {
+        eprintln!(
+            "auqaflow chat: watch interrupted; resume read-only with `auqaflow run watch --run-id {id} --after-seq 0 --endpoint {}` or read text with `auqaflow run output --run-id {id}` (model request is not resent)",
+            config.options.endpoint
+        );
+    }
+    Err(watch_error)
+}
+
+async fn find_run_id_for_key(
+    control: &mut DaemonClient,
+    config: &ChatTurnConfig,
+) -> Option<String> {
+    let page = control
+        .session_get(SessionGetParams {
+            session_id: config.session_id.clone(),
+            runs_offset: None,
+            messages_offset: Some(0),
+        })
+        .await
+        .ok()?;
+    page.runs
+        .into_iter()
+        .find(|r| r.request_key == config.request_key)
+        .map(|r| r.run_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::timeout;
+
+    struct TestTempDir(PathBuf);
+    impl TestTempDir {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("aq007-cli-unit-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            for _ in 0..25 {
+                if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    fn synthetic_reset_error() -> ClientError {
+        ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "synthetic connection reset",
+        ))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reviewer_interrupted_submission_cannot_substitute_other_revision() {
+        let tmp = TestTempDir::new();
+        let data_dir = tmp.0.join("data");
+        let ws_dir = tmp.0.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let endpoint = format!("aq007-cli-rec-{}-{nanos}", std::process::id());
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(auqaflow_daemon::run_until(
+            auqaflow_daemon::DaemonConfig {
+                endpoint: endpoint.clone(),
+                idle_grace: Duration::from_secs(60),
+                data_dir: Some(data_dir.clone()),
+                vault: Some(std::sync::Arc::new(
+                    auqaflow_application::InMemoryCredentialVault::new(),
+                )),
+                provider_registry: None,
+                ..Default::default()
+            },
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let options = ClientOptions {
+            endpoint: endpoint.clone(),
+            daemon_path: std::env::current_exe().unwrap(),
+            data_dir: Some(data_dir.clone()),
+            startup_timeout: Duration::from_secs(15),
+            request_timeout: Duration::from_secs(15),
+            idle_grace: Duration::from_secs(60),
+            ..ClientOptions::default()
+        };
+        let mut client = timeout_client_connect(&options).await;
+        let store_id = client.expected_store_identity().to_owned();
+        let ws = client
+            .workspace_open(WorkspaceOpenParams {
+                path: ws_dir.to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap();
+        let session_id = client
+            .session_create(SessionCreateParams {
+                workspace_id: ws.workspace_id,
+                title: Some("recovery".to_owned()),
+            })
+            .await
+            .unwrap()
+            .session_id;
+
+        let base1 = "http://127.0.0.1:19481".to_owned();
+        let base2 = "http://127.0.0.1:19482".to_owned();
+        let p1 = client
+            .profile_import(ProfileImportParams {
+                json: json!({
+                    "format": "auqaflow.profile/1",
+                    "id": "cli-recovery-p",
+                    "protocol": "mock",
+                    "base_url": base1,
+                    "model": "mock-model",
+                    "timeout_ms": 8000,
+                    "capabilities": {"streaming": true, "usage": true}
+                })
+                .to_string(),
+                on_duplicate: None,
+                expected_store_identity: store_id.clone(),
+            })
+            .await
+            .unwrap()
+            .profile;
+        let rev1 = p1.revision.clone();
+
+        let p2 = client
+            .profile_update(auqaflow_protocol::ProfileUpdateParams {
+                id: p1.id.clone(),
+                protocol: None,
+                base_url: Some(base2.clone()),
+                model: None,
+                timeout_ms: None,
+                capabilities: None,
+                expected_store_identity: store_id.clone(),
+            })
+            .await
+            .unwrap()
+            .profile;
+        assert_ne!(p2.revision, rev1);
+
+        // Competing run admitted with same key/prompt/budgets under the new endpoint and revision.
+        let competing = client
+            .chat_turn_start(ChatTurnStartParams {
+                session_id: session_id.clone(),
+                request_key: "shared-recovery-key".to_owned(),
+                prompt: "same prompt".to_owned(),
+                profile_id: p1.id.clone(),
+                expected_base_url: base2.clone(),
+                expected_profile_revision: p2.revision.clone(),
+                expected_store_identity: store_id.clone(),
+                max_output_tokens: None,
+                max_context_bytes: None,
+                max_context_turns: None,
+                max_estimated_tokens: None,
+                expected_context_hash: None,
+                expected_history_watermark: None,
+                history_consent: None,
+            })
+            .await
+            .unwrap();
+        let competing_run_id = competing.run.run_id.clone();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let detail = client
+                    .run_get(RunGetParams {
+                        run_id: competing_run_id.clone(),
+                        messages_offset: Some(0),
+                    })
+                    .await
+                    .unwrap();
+                if state_is_terminal(detail.run.state) {
+                    assert_eq!(detail.run.state, RunStateWire::Succeeded);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let base_cfg = ChatTurnConfig {
+            options: options.clone(),
+            session_id: session_id.clone(),
+            profile_id: p1.id.clone(),
+            prompt: "same prompt".to_owned(),
+            request_key: "shared-recovery-key".to_owned(),
+            max_output_tokens: None,
+            max_context_bytes: None,
+            max_context_turns: None,
+            max_estimated_tokens: None,
+            expected_base_url: Some(base1.clone()),
+            expected_revision: Some(rev1.clone()),
+            yes_history: false,
+            json: true,
+        };
+
+        // Conflicting original selection: recovery must NOT substitute the competing run's
+        // endpoint/revision; it returns conflict and leaves the competing run untouched.
+        let err = recover_interrupted_submit(&mut client, &base_cfg, synthetic_reset_error())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Rpc(ref e) if e.code == -32005),
+            "expected -32005 conflict, got {err:?}"
+        );
+
+        // Identical-intent positive recovery resumes watch on the admitted run and exits 0.
+        let cfg_ok = ChatTurnConfig {
+            expected_base_url: Some(base2.clone()),
+            expected_revision: Some(p2.revision.clone()),
+            ..base_cfg.clone()
+        };
+        let code = recover_interrupted_submit(&mut client, &cfg_ok, synthetic_reset_error())
+            .await
+            .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        // Different max_output_tokens intent is also rejected without watching another run.
+        let mut cfg_out_changed = cfg_ok.clone();
+        cfg_out_changed.max_output_tokens = Some(64);
+        assert!(
+            recover_interrupted_submit(&mut client, &cfg_out_changed, synthetic_reset_error())
+                .await
+                .is_err()
+        );
+
+        // Missing admitted key: no automatic model resubmission.
+        let mut cfg_missing = base_cfg.clone();
+        cfg_missing.request_key = "never-admitted-key".to_owned();
+        assert!(
+            recover_interrupted_submit(&mut client, &cfg_missing, synthetic_reset_error())
+                .await
+                .is_err()
+        );
+        let detail = client
+            .session_get(SessionGetParams {
+                session_id: session_id.clone(),
+                runs_offset: None,
+                messages_offset: Some(0),
+            })
+            .await
+            .unwrap();
+        assert_eq!(detail.runs.len(), 1, "recovery never admitted another run");
+        assert_eq!(detail.runs[0].run_id, competing_run_id);
+
+        client.close().await;
+        let _ = stop_tx.send(());
+        timeout(Duration::from_secs(20), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn timeout_client_connect(options: &ClientOptions) -> DaemonClient {
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok(client) = DaemonClient::connect_existing(options).await {
+                    break client;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("in-process daemon accepts named pipe client")
+    }
 }

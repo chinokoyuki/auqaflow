@@ -1,8 +1,11 @@
+mod context_sql;
 mod migrations;
 mod profile_sql;
 mod sql;
 
-pub use migrations::{MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATION_V3_SQL, MIGRATION_V4_SQL};
+pub use migrations::{
+    MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATION_V3_SQL, MIGRATION_V4_SQL, MIGRATION_V5_SQL,
+};
 
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
@@ -13,11 +16,12 @@ use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use auqaflow_core::{
-    CreateRunParams, CreateStreamRunParams, EventPage, NewProfile, ProfileDuplicateMode,
+    ChatHistoryPage, CreateRunParams, CreateStreamRunParams, CreateTurnRunParams, EventPage,
+    HistoryCandidatesSnapshot, HistoryPairText, NewProfile, ProfileDuplicateMode,
     ProfileImportStorageResult, ProfileUpdateStorageResult, ProfileUpdateValues, ProviderProfile,
     Run, RunId, RunState, RunStore, Session, SessionId, StartRunRecord, StorageError,
-    StoredMessage, StreamBatchCommit, StreamFinalizeRequest, StreamOutputPage, VaultJournalEntry,
-    Workspace, WorkspaceId,
+    StoredMessage, StreamBatchCommit, StreamFinalizeRequest, StreamOutputPage, TurnContextRecord,
+    TurnRunRecord, VaultJournalEntry, Workspace, WorkspaceId,
 };
 
 const QUEUE_CAPACITY: usize = 64;
@@ -624,6 +628,53 @@ impl RunStore for SqliteStore {
     ) -> impl std::future::Future<Output = Result<(), StorageError>> + Send {
         self.write_job(move |conn| {
             profile_sql::delete_vault_journal_entries_sql(conn, &ref_suffixes, now_ms)
+        })
+    }
+
+    fn read_history_candidates(
+        &self,
+        session_id: SessionId,
+        scan_limit: u32,
+    ) -> impl std::future::Future<Output = Result<HistoryCandidatesSnapshot, StorageError>> + Send
+    {
+        self.query_job(move |conn| {
+            context_sql::read_history_candidates_sql(conn, &session_id, scan_limit)
+        })
+    }
+
+    fn read_history_pair_texts(
+        &self,
+        session_id: SessionId,
+        expected: Vec<(String, u64, u64)>,
+    ) -> impl std::future::Future<Output = Result<Vec<HistoryPairText>, StorageError>> + Send {
+        self.query_job(move |conn| {
+            context_sql::read_history_pair_texts_sql(conn, &session_id, &expected)
+        })
+    }
+
+    fn get_turn_context(
+        &self,
+        run_id: RunId,
+    ) -> impl std::future::Future<Output = Result<Option<TurnContextRecord>, StorageError>> + Send
+    {
+        self.query_job(move |conn| context_sql::get_turn_context_sql(conn, &run_id))
+    }
+
+    fn start_turn_run_record(
+        &self,
+        params: CreateTurnRunParams,
+    ) -> impl std::future::Future<Output = Result<TurnRunRecord, StorageError>> + Send {
+        self.write_job(move |conn| context_sql::start_turn_run_sql(conn, &params))
+    }
+
+    fn list_chat_history(
+        &self,
+        session_id: SessionId,
+        offset: u32,
+        limit: u32,
+    ) -> impl std::future::Future<Output = Result<ChatHistoryPage, StorageError>> + Send {
+        self.query_job(move |conn| {
+            context_sql::list_chat_history_sql(conn, &session_id, offset, limit)
         })
     }
 }
