@@ -118,6 +118,9 @@ async fn vault_faults_and_restart_over_real_pipes_preserve_consistency() {
             accept_workers: 4,
             data_dir: Some(tmp.0.clone()),
             vault: Some(vault.clone()),
+
+            provider_registry: None,
+            shutdown_grace: Duration::from_secs(30),
         },
         async move {
             let _ = shutdown_rx.await;
@@ -265,6 +268,9 @@ async fn vault_faults_and_restart_over_real_pipes_preserve_consistency() {
             accept_workers: 4,
             data_dir: Some(tmp.0.clone()),
             vault: Some(vault.clone()),
+
+            provider_registry: None,
+            shutdown_grace: Duration::from_secs(30),
         },
         async move {
             let _ = shutdown2_rx.await;
@@ -330,6 +336,9 @@ async fn direct_rpc_absent_or_mismatched_store_preconditions_fail_closed() {
             accept_workers: 4,
             data_dir: Some(tmp.0.clone()),
             vault: Some(vault.clone()),
+
+            provider_registry: None,
+            shutdown_grace: Duration::from_secs(30),
         },
         async move {
             let _ = shutdown_rx.await;
@@ -655,6 +664,9 @@ async fn interrupted_daemon_lifecycle_supervises_blocked_vault_write_before_stor
             accept_workers: 4,
             data_dir: Some(tmp.0.clone()),
             vault: Some(vault),
+
+            provider_registry: None,
+            shutdown_grace: Duration::from_secs(30),
         },
         async move {
             let _ = shutdown_rx.await;
@@ -742,6 +754,9 @@ async fn rpc_delete_reports_cleanup_pending_and_recovers_on_repeat() {
             accept_workers: 4,
             data_dir: Some(tmp.0.clone()),
             vault: Some(vault.clone()),
+
+            provider_registry: None,
+            shutdown_grace: Duration::from_secs(30),
         },
         async move {
             let _ = shutdown_rx.await;
@@ -858,6 +873,9 @@ async fn shutdown_past_30s_keeps_store_lock_and_cleans_late_vault_write() {
             accept_workers: 4,
             data_dir: Some(tmp.0.clone()),
             vault: Some(vault),
+
+            provider_registry: None,
+            shutdown_grace: Duration::from_secs(30),
         },
         async move {
             let _ = shutdown_rx.await;

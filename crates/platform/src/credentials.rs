@@ -2,10 +2,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 use std::slice;
 
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
 use windows_sys::Win32::Security::Credentials::{
     CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
     CredDeleteW, CredFree, CredReadW, CredWriteW,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
 };
 
 use auqaflow_core::{Credential, CredentialError, CredentialRef, CredentialStore};
@@ -52,6 +56,41 @@ fn last_os_error_message(action: &str) -> String {
     format!("{action} failed (os error code {code})")
 }
 
+// Windows Credential Manager drops or hides entries when CredWriteW calls run
+// concurrently across threads/processes (reproduced on Windows 11 with zero
+// intervening deletes). Serialize vault mutations session-wide with a named
+// kernel mutex; reads remain concurrent.
+struct VaultWriteLockGuard(HANDLE);
+
+impl Drop for VaultWriteLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn acquire_vault_write_lock() -> Result<VaultWriteLockGuard, CredentialError> {
+    let name = wide_null(r"Local\auqaflow-credential-vault-write-v1");
+    let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(CredentialError::new(last_os_error_message(
+            "vault write lock create",
+        )));
+    }
+    let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+    if wait != 0x0000_0000 && wait != 0x0000_0080 {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Err(CredentialError::new(format!(
+            "vault write lock wait failed (status {wait:#x})"
+        )));
+    }
+    Ok(VaultWriteLockGuard(handle))
+}
+
 impl CredentialStore for WindowsCredentialVault {
     fn set(
         &self,
@@ -71,6 +110,7 @@ impl CredentialStore for WindowsCredentialVault {
 
         let target_wide = wide_null(target);
         let username_wide = wide_null("auqaflow");
+        let _write_guard = acquire_vault_write_lock()?;
         let mut cred = CREDENTIALW {
             Type: CRED_TYPE_GENERIC,
             TargetName: target_wide.as_ptr() as *mut u16,
@@ -123,6 +163,7 @@ impl CredentialStore for WindowsCredentialVault {
     }
 
     fn clear(&self, reference: &CredentialRef) -> Result<(), CredentialError> {
+        let _write_guard = acquire_vault_write_lock()?;
         let target_wide = wide_null(reference.as_str());
         let ok = unsafe { CredDeleteW(target_wide.as_ptr(), CRED_TYPE_GENERIC, 0) };
         if ok == 0 {
@@ -202,5 +243,44 @@ mod tests {
         guard.refs.clear();
         assert!(vault.resolve(&ref_a).unwrap().is_none());
         assert!(vault.resolve(&ref_b).unwrap().is_none());
+    }
+
+    #[test]
+    fn concurrent_vault_writes_do_not_lose_entries() {
+        let mut handles = Vec::new();
+        for t in 0..4u32 {
+            handles.push(std::thread::spawn(move || {
+                let vault = WindowsCredentialVault::new();
+                let mut refs = Vec::new();
+                for i in 0..4u32 {
+                    let nanos = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos();
+                    let target = format!(
+                        "auqaflow/test-only/parallel/{}/{t}-{i}-{nanos}",
+                        std::process::id()
+                    );
+                    let r = CredentialRef::new(target);
+                    refs.push(r.clone());
+                    vault
+                        .set(
+                            &r,
+                            &Credential::new(format!("sk-synthetic-parallel-{t}-{i}")),
+                        )
+                        .unwrap();
+                }
+                for r in &refs {
+                    assert!(
+                        vault.resolve(r).unwrap().is_some(),
+                        "vault entry must survive"
+                    );
+                    let _ = vault.clear(r);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

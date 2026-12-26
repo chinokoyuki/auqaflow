@@ -1,4 +1,4 @@
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -8,11 +8,13 @@ use auqaflow_platform::{is_stdin_console, read_masked_line};
 use auqaflow_protocol::{
     CredentialClearParams, CredentialSetParams, ModelCapabilitiesPatch, ProfileDeleteParams,
     ProfileImportParams, ProfileListParams, ProfileUpdateParams, RunCancelParams, RunGetParams,
-    RunStartParams, RunSubscribeParams, SessionCreateParams, SessionGetParams, SessionListParams,
-    WorkspaceOpenParams,
+    RunInfo, RunOutputParams, RunStartParams, RunStateWire, RunStreamStartParams,
+    RunSubscribeParams, RunSubscribeResult, SessionCreateParams, SessionGetParams,
+    SessionListParams, WorkspaceOpenParams,
 };
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
+use serde_json::json;
 
 #[derive(Debug, Parser)]
 #[command(name = "auqaflow", version, about = "auqaflow command line client")]
@@ -132,9 +134,62 @@ struct SessionGetArgs {
 #[derive(Debug, Subcommand)]
 enum RunAction {
     Start(RunStartArgs),
+    Stream(RunStreamArgs),
+    Watch(RunWatchArgs),
+    Output(RunOutputArgs),
     Get(RunGetArgs),
     Cancel(RunCancelArgs),
     Subscribe(RunSubscribeArgs),
+}
+
+#[derive(Debug, Args)]
+struct RunStreamArgs {
+    #[arg(long)]
+    session_id: String,
+    #[arg(long)]
+    request_key: String,
+    #[arg(long)]
+    prompt: String,
+    #[arg(long)]
+    profile_id: String,
+    #[arg(long)]
+    max_output_tokens: Option<u32>,
+    #[arg(long)]
+    expected_base_url: Option<String>,
+    #[arg(long)]
+    expected_revision: Option<String>,
+    #[arg(long)]
+    after_seq: Option<u64>,
+    #[arg(long)]
+    no_wait: bool,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    conn: ConnArgs,
+}
+
+#[derive(Debug, Args)]
+struct RunWatchArgs {
+    #[arg(long)]
+    run_id: String,
+    #[arg(long, default_value_t = 0)]
+    after_seq: u64,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    conn: ConnArgs,
+}
+
+#[derive(Debug, Args)]
+struct RunOutputArgs {
+    #[arg(long)]
+    run_id: String,
+    #[arg(long)]
+    after_byte: Option<u64>,
+    #[arg(long)]
+    max_bytes: Option<u32>,
+    #[command(flatten)]
+    conn: ConnArgs,
 }
 
 #[derive(Debug, Args)]
@@ -388,6 +443,22 @@ async fn main() -> ExitCode {
                             prompt: args.prompt,
                             steps: args.steps,
                             step_delay_ms: args.step_delay_ms,
+                        })
+                        .await?;
+                    print_json(&result)
+                })
+                .await
+            }
+            RunAction::Stream(args) => run_stream_command(args).await,
+            RunAction::Watch(args) => run_watch_command(args).await,
+            RunAction::Output(args) => {
+                let conn = args.conn.clone();
+                call_service(&conn, |mut client| async move {
+                    let result = client
+                        .run_output(RunOutputParams {
+                            run_id: args.run_id,
+                            after_byte: args.after_byte,
+                            max_bytes: args.max_bytes,
                         })
                         .await?;
                     print_json(&result)
@@ -803,4 +874,390 @@ fn read_import_json(file: Option<&str>, json: Option<&str>) -> Result<String, &'
         (None, Some(text)) => Ok(text.to_owned()),
         _ => Err("provide exactly one of --file or --json for profile import"),
     }
+}
+
+const EXIT_RUN_NOT_SUCCEEDED: u8 = 6;
+
+async fn run_stream_command(args: RunStreamArgs) -> ExitCode {
+    let options = options_for(&args.conn);
+    let mut control = match DaemonClient::connect_or_start(&options).await {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("auqaflow: {error}");
+            return ExitCode::from(exit_code_for(&error));
+        }
+    };
+
+    if !control.store_identity_verified() {
+        let error = ClientError::StoreIdentityMismatch {
+            expected: control.expected_store_identity().to_owned(),
+            actual: control.initialize.store_identity.clone(),
+        };
+        eprintln!("auqaflow: {error}");
+        return ExitCode::from(exit_code_for(&error));
+    }
+
+    let expected_store_identity = control.expected_store_identity().to_owned();
+    let explicit_preconditions = match (&args.expected_base_url, &args.expected_revision) {
+        (Some(base_url), Some(revision)) => Some((base_url.clone(), revision.clone())),
+        _ => None,
+    };
+
+    // With both explicit preconditions supplied, submit directly so an exact retry can
+    // replay an accepted run even after its profile was edited or deleted. Fresh stale
+    // or missing selections are still validated and rejected by the daemon.
+    let (profile_id, base_url, revision, fallback_model, fallback_protocol) =
+        if let Some((base_url, revision)) = explicit_preconditions {
+            (args.profile_id.clone(), base_url, revision, None, None)
+        } else {
+            let profile_list = match control
+                .profile_list(ProfileListParams {
+                    limit: Some(1),
+                    id: Some(args.profile_id.clone()),
+                    expected_store_identity: expected_store_identity.clone(),
+                })
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!("auqaflow: {error}");
+                    return ExitCode::from(exit_code_for(&error));
+                }
+            };
+            let Some(profile) = profile_list.profiles.into_iter().next() else {
+                eprintln!("auqaflow: profile '{}' was not found", args.profile_id);
+                return ExitCode::from(3);
+            };
+            let base_url = args
+                .expected_base_url
+                .unwrap_or_else(|| profile.base_url.clone());
+            let revision = args
+                .expected_revision
+                .unwrap_or_else(|| profile.revision.clone());
+            (
+                profile.id,
+                base_url,
+                revision,
+                Some(profile.model),
+                Some(profile.protocol),
+            )
+        };
+
+    let started = match control
+        .run_stream_start(RunStreamStartParams {
+            session_id: args.session_id,
+            request_key: args.request_key,
+            prompt: args.prompt,
+            profile_id: profile_id.clone(),
+            expected_base_url: base_url.clone(),
+            expected_profile_revision: revision,
+            expected_store_identity,
+            max_output_tokens: args.max_output_tokens,
+        })
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("auqaflow: {error}");
+            return ExitCode::from(exit_code_for(&error));
+        }
+    };
+
+    let model = started
+        .run
+        .selection
+        .as_ref()
+        .map(|s| s.model.as_str())
+        .or(fallback_model.as_deref())
+        .unwrap_or("unknown");
+    let protocol = started
+        .run
+        .selection
+        .as_ref()
+        .map(|s| s.protocol.as_str())
+        .or(fallback_protocol.as_deref())
+        .unwrap_or("unknown");
+    let bound_endpoint = started
+        .run
+        .selection
+        .as_ref()
+        .map(|s| s.base_url.as_str())
+        .unwrap_or(base_url.as_str());
+    eprintln!(
+        "auqaflow: streaming selection profile={} protocol={} model={} endpoint={} revision={}",
+        started
+            .run
+            .selection
+            .as_ref()
+            .map_or(profile_id.as_str(), |s| s.profile_id.as_str()),
+        protocol,
+        model,
+        bound_endpoint,
+        started.expected_profile_revision
+    );
+
+    if args.no_wait {
+        return print_json(&started).unwrap_or(ExitCode::from(1));
+    }
+
+    if args.json {
+        let line = json!({
+            "kind": "started",
+            "run_id": started.run.run_id,
+            "created": started.created,
+            "state": started.run.state,
+            "model": model,
+            "base_url": bound_endpoint,
+            "expected_profile_revision": started.expected_profile_revision,
+        });
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+    } else {
+        eprintln!(
+            "auqaflow: run_id={} created={} state={}",
+            started.run.run_id,
+            started.created,
+            started.run.state.as_str()
+        );
+    }
+
+    match watch_stream_events(
+        &mut control,
+        &options,
+        started.run.run_id,
+        args.after_seq.unwrap_or(0),
+        args.json,
+    )
+    .await
+    {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("auqaflow: {error}");
+            ExitCode::from(exit_code_for(&error))
+        }
+    }
+}
+
+async fn run_watch_command(args: RunWatchArgs) -> ExitCode {
+    let options = options_for(&args.conn);
+    let mut control = match DaemonClient::connect_or_start(&options).await {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("auqaflow: {error}");
+            return ExitCode::from(exit_code_for(&error));
+        }
+    };
+    match watch_stream_events(
+        &mut control,
+        &options,
+        args.run_id,
+        args.after_seq,
+        args.json,
+    )
+    .await
+    {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("auqaflow: {error}");
+            ExitCode::from(exit_code_for(&error))
+        }
+    }
+}
+
+fn state_is_terminal(state: RunStateWire) -> bool {
+    matches!(
+        state,
+        RunStateWire::Succeeded
+            | RunStateWire::Failed
+            | RunStateWire::Cancelled
+            | RunStateWire::Interrupted
+    )
+}
+
+async fn watch_stream_events(
+    control: &mut DaemonClient,
+    sub_options: &ClientOptions,
+    run_id: String,
+    after_seq: u64,
+    json_lines: bool,
+) -> Result<ExitCode, ClientError> {
+    let mut subscription = DaemonClient::connect_or_start(sub_options).await?;
+    let mut cursor = after_seq;
+    let mut last_emitted_seq = after_seq;
+    let interrupt = interrupt_signal();
+    tokio::pin!(interrupt);
+    let mut cancel_requested = false;
+
+    loop {
+        let polled: Result<Option<RunSubscribeResult>, ClientError> = {
+            let subscribe_call = subscription.run_subscribe(RunSubscribeParams {
+                run_id: run_id.clone(),
+                after_seq: cursor,
+                limit: Some(50),
+                max_wait_ms: Some(1_000),
+            });
+            tokio::pin!(subscribe_call);
+            if cancel_requested {
+                subscribe_call.await.map(Some)
+            } else {
+                tokio::select! {
+                    _ = &mut interrupt => Ok(None),
+                    result = &mut subscribe_call => result.map(Some),
+                }
+            }
+        };
+
+        let page = match polled {
+            Ok(Some(page)) => page,
+            Ok(None) => {
+                // `subscribe_call` was dropped above, which marks the old subscription
+                // connection unusable. Send control cancel on `control` and resume on a
+                // fresh subscription connection from the last processed cursor.
+                let cancel_result = control
+                    .run_cancel(RunCancelParams {
+                        run_id: run_id.clone(),
+                    })
+                    .await;
+                subscription = DaemonClient::connect_or_start(sub_options).await?;
+                cancel_result?;
+                cancel_requested = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+
+        let mut saw_terminal_event = false;
+        for event in &page.events {
+            if event.seq <= last_emitted_seq {
+                continue;
+            }
+            last_emitted_seq = event.seq;
+            if event.byte_offset.is_some()
+                && let Some(text) = event.message_content.as_deref().filter(|s| !s.is_empty())
+            {
+                if json_lines {
+                    println!(
+                        "{}",
+                        json!({
+                            "kind": "delta",
+                            "seq": event.seq,
+                            "byte_offset": event.byte_offset,
+                            "text": text,
+                        })
+                    );
+                } else {
+                    print!("{text}");
+                }
+                let _ = std::io::stdout().flush();
+            }
+            if state_is_terminal(event.state)
+                && matches!(
+                    event.event_type.as_str(),
+                    "run.succeeded" | "run.failed" | "run.cancelled" | "run.interrupted"
+                )
+            {
+                saw_terminal_event = true;
+            }
+        }
+        cursor = page.next_cursor.max(cursor);
+
+        if saw_terminal_event {
+            let detail = control
+                .run_get(RunGetParams {
+                    run_id: run_id.clone(),
+                    messages_offset: None,
+                })
+                .await?;
+            if state_is_terminal(detail.run.state) {
+                return emit_terminal_summary(&detail.run, json_lines);
+            }
+        } else if page.tail_seq <= cursor {
+            let detail = control
+                .run_get(RunGetParams {
+                    run_id: run_id.clone(),
+                    messages_offset: None,
+                })
+                .await?;
+            if state_is_terminal(detail.run.state) && detail.run.last_event_seq <= cursor {
+                return emit_terminal_summary(&detail.run, json_lines);
+            }
+        }
+    }
+}
+
+async fn interrupt_signal() {
+    #[cfg(windows)]
+    {
+        match (
+            tokio::signal::windows::ctrl_c(),
+            tokio::signal::windows::ctrl_break(),
+        ) {
+            (Ok(mut ctrl_c), Ok(mut ctrl_break)) => {
+                tokio::select! {
+                    _ = ctrl_c.recv() => {}
+                    _ = ctrl_break.recv() => {}
+                }
+            }
+            _ => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn emit_terminal_summary(run: &RunInfo, json_lines: bool) -> Result<ExitCode, ClientError> {
+    let message_status =
+        run.message_status
+            .as_deref()
+            .unwrap_or(if run.state == RunStateWire::Succeeded {
+                "complete"
+            } else {
+                "partial"
+            });
+    if json_lines {
+        println!(
+            "{}",
+            json!({
+                "kind": "terminal",
+                "state": run.state,
+                "message_status": message_status,
+                "stop_reason": run.stop_reason,
+                "finish_reason": run.finish_reason,
+                "usage": run.usage,
+                "output_bytes": run.output_bytes,
+                "last_event_seq": run.last_event_seq,
+            })
+        );
+        let _ = std::io::stdout().flush();
+    } else {
+        let usage_text = run.usage.map_or_else(
+            || "none".to_owned(),
+            |u| format!("input={} output={}", u.input_tokens, u.output_tokens),
+        );
+        eprintln!();
+        eprintln!(
+            "auqaflow: state={} message_status={} finish_reason={:?} usage={} output_bytes={} stop_reason={:?}",
+            run.state.as_str(),
+            message_status,
+            run.finish_reason,
+            usage_text,
+            run.output_bytes.unwrap_or(0),
+            run.stop_reason
+        );
+        if message_status == "partial" && run.finish_reason.as_deref() == Some("max_tokens") {
+            eprintln!(
+                "auqaflow: partial output stopped at max_output_tokens; committed text is retained (use run.output to read it)"
+            );
+        }
+    }
+    let code = if run.state == RunStateWire::Succeeded && message_status == "complete" {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_RUN_NOT_SUCCEEDED)
+    };
+    Ok(code)
 }

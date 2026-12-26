@@ -7,6 +7,8 @@ pub const MAX_ID_BYTES: usize = 128;
 pub const MAX_REQUEST_KEY_BYTES: usize = 128;
 pub const MAX_PROMPT_BYTES: usize = 16 * 1024;
 pub const MAX_TITLE_BYTES: usize = 256;
+pub const SNAPSHOT_INLINE_TEXT_MAX_BYTES: usize = 32 * 1024;
+pub const MAX_STREAM_SEGMENT_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainError(pub &'static str);
@@ -123,6 +125,40 @@ impl RunState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSelection {
+    pub profile_id: String,
+    pub protocol: String,
+    pub model: String,
+    pub base_url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamMessageStatus {
+    InProgress,
+    Complete,
+    Partial,
+}
+
+impl StreamMessageStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+        }
+    }
+
+    pub fn from_label(value: &str) -> Option<Self> {
+        match value {
+            "in_progress" => Some(Self::InProgress),
+            "complete" => Some(Self::Complete),
+            "partial" => Some(Self::Partial),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub id: RunId,
     pub session_id: SessionId,
@@ -136,6 +172,11 @@ pub struct Run {
     pub started_at_ms: Option<i64>,
     pub finished_at_ms: Option<i64>,
     pub last_event_seq: u64,
+    pub selection: Option<RunSelection>,
+    pub finish_reason: Option<String>,
+    pub input_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+    pub output_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +237,7 @@ pub struct DurableEvent {
     pub message_role: Option<Role>,
     pub message_content: Option<String>,
     pub detail: Option<String>,
+    pub byte_offset: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,4 +263,47 @@ pub struct CreateRunParams {
 pub struct StartRunRecord {
     pub run: Run,
     pub created: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateStreamRunParams {
+    pub run_id: RunId,
+    pub session_id: SessionId,
+    pub request_key: String,
+    pub request_payload: String,
+    pub prompt: String,
+    pub selection: RunSelection,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamBatchCommit {
+    pub run: Run,
+    pub total_bytes: u64,
+    pub appended: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamFinalizeRequest {
+    pub run_id: RunId,
+    pub expected: Vec<RunState>,
+    pub to_state: RunState,
+    pub finish_reason: Option<String>,
+    pub stop_reason: String,
+    pub input_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+    pub tail_text: Option<String>,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamOutputPage {
+    pub run: Run,
+    pub message_id: i64,
+    pub message_status: StreamMessageStatus,
+    pub text: String,
+    pub byte_offset: u64,
+    pub next_byte: u64,
+    pub total_bytes: u64,
+    pub has_more: bool,
 }

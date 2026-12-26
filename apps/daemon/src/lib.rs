@@ -17,7 +17,7 @@ use auqaflow_protocol::{
     ProtocolLimits, ProtocolSession, RpcErrorObject, RpcRequest, RpcResponse, ServerIdentity,
     encode_frame,
 };
-use auqaflow_providers::MockProvider;
+use auqaflow_providers::{MockProvider, ProviderRegistry};
 use auqaflow_storage::SqliteStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
@@ -39,6 +39,8 @@ pub struct DaemonConfig {
     pub accept_workers: usize,
     pub data_dir: Option<PathBuf>,
     pub vault: Option<Arc<dyn CredentialStore>>,
+    pub provider_registry: Option<Arc<ProviderRegistry>>,
+    pub shutdown_grace: Duration,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -50,6 +52,8 @@ impl std::fmt::Debug for DaemonConfig {
             .field("accept_workers", &self.accept_workers)
             .field("data_dir", &self.data_dir)
             .field("vault_override", &self.vault.is_some())
+            .field("registry_override", &self.provider_registry.is_some())
+            .field("shutdown_grace", &self.shutdown_grace)
             .finish()
     }
 }
@@ -63,6 +67,8 @@ impl Default for DaemonConfig {
             accept_workers: 8,
             data_dir: None,
             vault: None,
+            provider_registry: None,
+            shutdown_grace: Duration::from_secs(30),
         }
     }
 }
@@ -172,15 +178,6 @@ where
             return Err(DaemonError::Task(error.to_string()));
         }
     };
-    let service = Arc::new(RunService::new(
-        Arc::clone(&store),
-        Arc::new(MockProvider::new()),
-        store.commit_watch(),
-    ));
-    service
-        .recover_interrupted()
-        .await
-        .map_err(|error| DaemonError::Task(error.to_string()))?;
     let vault: Arc<dyn CredentialStore> = config
         .vault
         .clone()
@@ -190,6 +187,25 @@ where
         vault,
         store_key.clone(),
     ));
+    let service = Arc::new(
+        RunService::new(
+            Arc::clone(&store),
+            Arc::new(MockProvider::new()),
+            store.commit_watch(),
+        )
+        .with_profile_streaming(
+            Arc::clone(&profile_service),
+            config
+                .provider_registry
+                .clone()
+                .unwrap_or_else(|| Arc::new(ProviderRegistry::builtin())),
+        )
+        .with_shutdown_grace(config.shutdown_grace),
+    );
+    service
+        .recover_interrupted()
+        .await
+        .map_err(|error| DaemonError::Task(error.to_string()))?;
     profile_service
         .retry_vault_cleanup()
         .await

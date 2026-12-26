@@ -110,7 +110,7 @@ async fn m1_only_database_migrates_to_v2_preserving_data_and_reopening() {
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
     };
-    assert_eq!(versions, vec![1, 2, 3]);
+    assert_eq!(versions, vec![1, 2, 3, 4]);
     assert_eq!(reopened.list_profiles(10).await.unwrap().len(), 1);
     assert_eq!(
         reopened

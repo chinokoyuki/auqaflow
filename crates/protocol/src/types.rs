@@ -2,10 +2,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 2;
+pub const PROTOCOL_MINOR: u32 = 3;
 pub const PROTOCOL_VERSION_1_0: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
 pub const PROTOCOL_VERSION_1_1: ProtocolVersion = ProtocolVersion { major: 1, minor: 1 };
 pub const PROTOCOL_VERSION_1_2: ProtocolVersion = ProtocolVersion { major: 1, minor: 2 };
+pub const PROTOCOL_VERSION_1_3: ProtocolVersion = ProtocolVersion { major: 1, minor: 3 };
 
 pub const MAX_FRAME_BYTES: u32 = 1024 * 1024;
 pub const DEFAULT_MAX_FRAME_BYTES: u32 = MAX_FRAME_BYTES;
@@ -26,6 +27,8 @@ pub const PROFILE_UPDATE_METHOD: &str = "profile.update";
 pub const PROFILE_DELETE_METHOD: &str = "profile.delete";
 pub const CREDENTIAL_SET_METHOD: &str = "credential.set";
 pub const CREDENTIAL_CLEAR_METHOD: &str = "credential.clear";
+pub const RUN_STREAM_START_METHOD: &str = "run.stream_start";
+pub const RUN_OUTPUT_METHOD: &str = "run.output";
 
 pub const CAP_HEALTH: &str = "health";
 pub const CAP_WORKSPACE: &str = "workspace";
@@ -34,6 +37,7 @@ pub const CAP_RUN: &str = "run";
 pub const CAP_EVENTS: &str = "events";
 pub const CAP_PROFILE: &str = "profile";
 pub const CAP_CREDENTIAL: &str = "credential";
+pub const CAP_RUN_STREAM: &str = "run_stream";
 pub const SERVER_CAPABILITIES: &[&str] = &[
     CAP_HEALTH,
     CAP_WORKSPACE,
@@ -42,6 +46,7 @@ pub const SERVER_CAPABILITIES: &[&str] = &[
     CAP_EVENTS,
     CAP_PROFILE,
     CAP_CREDENTIAL,
+    CAP_RUN_STREAM,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

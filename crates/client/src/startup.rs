@@ -6,18 +6,19 @@ use auqaflow_platform::{
     store_identity, verify_pipe_server_peer,
 };
 use auqaflow_protocol::{
-    CAP_CREDENTIAL, CAP_PROFILE, CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD,
+    CAP_CREDENTIAL, CAP_PROFILE, CAP_RUN_STREAM, CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD,
     CredentialClearParams, CredentialClearResult, CredentialSetParams, CredentialSetResult,
     HealthResult, INITIALIZE_METHOD, InitializeParams, InitializeResult, MAX_FRAME_BYTES,
     PROFILE_DELETE_METHOD, PROFILE_IMPORT_METHOD, PROFILE_LIST_METHOD, PROFILE_UPDATE_METHOD,
-    PROTOCOL_VERSION_1_2, ProfileDeleteParams, ProfileDeleteResult, ProfileImportParams,
+    PROTOCOL_VERSION_1_3, ProfileDeleteParams, ProfileDeleteResult, ProfileImportParams,
     ProfileImportResult, ProfileListParams, ProfileListResult, ProfileUpdateParams,
-    ProfileUpdateResult, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_START_METHOD, RUN_SUBSCRIBE_METHOD,
-    RunCancelParams, RunCancelResult, RunGetParams, RunGetResult, RunStartParams, RunStartResult,
-    RunSubscribeParams, RunSubscribeResult, SESSION_CREATE_METHOD, SESSION_GET_METHOD,
-    SESSION_LIST_METHOD, SessionCreateParams, SessionGetParams, SessionGetResult, SessionInfo,
-    SessionListParams, SessionListResult, WORKSPACE_OPEN_METHOD, WorkspaceInfo,
-    WorkspaceOpenParams,
+    ProfileUpdateResult, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_OUTPUT_METHOD, RUN_START_METHOD,
+    RUN_STREAM_START_METHOD, RUN_SUBSCRIBE_METHOD, RunCancelParams, RunCancelResult, RunGetParams,
+    RunGetResult, RunOutputParams, RunOutputResult, RunStartParams, RunStartResult,
+    RunStreamStartParams, RunStreamStartResult, RunSubscribeParams, RunSubscribeResult,
+    SESSION_CREATE_METHOD, SESSION_GET_METHOD, SESSION_LIST_METHOD, SessionCreateParams,
+    SessionGetParams, SessionGetResult, SessionInfo, SessionListParams, SessionListResult,
+    WORKSPACE_OPEN_METHOD, WorkspaceInfo, WorkspaceOpenParams,
 };
 use serde_json::json;
 
@@ -273,6 +274,32 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn run_stream_start(
+        &mut self,
+        params: RunStreamStartParams,
+    ) -> Result<RunStreamStartResult, ClientError> {
+        self.verify_store_channel(CAP_RUN_STREAM)?;
+        self.connection
+            .call(
+                RUN_STREAM_START_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
+    pub async fn run_output(
+        &mut self,
+        params: RunOutputParams,
+    ) -> Result<RunOutputResult, ClientError> {
+        self.verify_store_channel(CAP_RUN_STREAM)?;
+        self.connection
+            .call(
+                RUN_OUTPUT_METHOD,
+                Some(serde_json::to_value(params).map_err(ClientError::Encode)?),
+            )
+            .await
+    }
+
     fn verify_store_channel(&self, required_capability: &str) -> Result<(), ClientError> {
         if !self.store_identity_verified() {
             return Err(ClientError::StoreIdentityMismatch {
@@ -287,7 +314,7 @@ impl DaemonClient {
             .any(|cap| cap == required_capability)
         {
             return Err(ClientError::InvalidConfiguration(format!(
-                "daemon did not negotiate capability {required_capability} on protocol 1.2"
+                "daemon did not negotiate capability {required_capability} for this protocol version"
             )));
         }
         Ok(())
@@ -386,7 +413,7 @@ async fn connect_loop(
                         let mut connection =
                             RpcConnection::new(stream, MAX_FRAME_BYTES, handshake_timeout);
                         let params = InitializeParams {
-                            protocol_version: PROTOCOL_VERSION_1_2,
+                            protocol_version: PROTOCOL_VERSION_1_3,
                             client_name: format!("auqaflow-client-{}", env!("CARGO_PKG_VERSION")),
                             capabilities: None,
                         };

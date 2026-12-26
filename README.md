@@ -135,7 +135,7 @@ CI note: this repository uses Git SHA-256 object format (64-character commit IDs
 - Running `auqaflowd.exe` directly prints exit code `10`: another daemon already owns that endpoint; clients should connect to the existing instance rather than starting more daemons.
 - Named pipes disappear automatically when their owning process exits; there is no socket file left behind. To clean up a manual test daemon still running, use Ctrl+C in its console or let its idle grace expire.
 
-## Durable sessions, mock runs and event replay (protocol 1.1, extended in 1.2)
+## Durable sessions, mock runs and event replay (protocol 1.1, extended in 1.2 and 1.3)
 
 The daemon persists workspaces, sessions, runs, messages and durable events in SQLite (`rusqlite`, bundled SQLite) using WAL mode, foreign keys and explicit versioned migrations in `schema_migrations`. All database work runs on one supervised writer OS thread behind a bounded queue, off the Tokio executor. `auqaflow-core` holds domain types and the `RunStore` port; `auqaflow-application` owns state transitions, policy and mock run supervision; `auqaflow-storage` implements the port. Neither the CLI nor `auqaflow-client` links SQLite.
 
@@ -153,7 +153,7 @@ The daemon persists workspaces, sessions, runs, messages and durable events in S
 
 ### RPC methods, capabilities and event replay
 
-Protocol version is now `1.2` (major `1` unchanged). `1.0` clients negotiate `1.0` and receive `initialize`/`health` only; `1.1` clients negotiate `1.1` with capabilities `health`, `workspace`, `session`, `run`, `events`. Protocol 1.2 adds capabilities `profile` and `credential` plus `store_identity` in `InitializeResult`; 1.0 and 1.1 clients never see 1.2 capabilities advertised and 1.2 methods return `METHOD_NOT_FOUND` on their connections.
+Protocol minor is now `1.3` (major `1` unchanged). `1.0` clients negotiate `1.0` and receive `initialize`/`health` only; `1.1` clients negotiate `1.1` with capabilities `health`, `workspace`, `session`, `run`, `events`. Protocol 1.2 adds capabilities `profile` and `credential` plus `store_identity` in `InitializeResult`. Protocol 1.3 adds capability `run_stream` and methods `run.stream_start` and `run.output` (see the AQ-006 section below). Clients negotiating 1.0–1.2 (or 1.3 clients that omit `run_stream` from requested capabilities) never receive the `run_stream` capability and `run.stream_start`/`run.output` return `METHOD_NOT_FOUND` on those connections; 1.2 profile/credential and 1.1 mock run behavior are unchanged.
 
 Methods added in 1.1: `workspace.open`, `session.create`, `session.list`, `session.get`, `run.start`, `run.get`, `run.cancel`, `run.subscribe`. They use typed JSON-RPC envelopes, preserve the 1 MiB frame cap, require `initialize` first and return structured errors (`-32602` invalid params/IDs, `-32004` not found, `-32005` request-key conflict, `-32006` invalid cursor).
 
@@ -290,7 +290,7 @@ Duplicate, update and delete semantics:
 
 ### Credential vault scoping, store identity verification and ordering
 
-- Vault entries are Windows Credential Manager generic credentials (`CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`) stored only by the daemon. Target names are namespaced as `auqaflow/v2/store=<store_key>/profile=<profile_id>/ref=<fresh_random_ref>` where `store_key` is the underlying directory identity (`winfs-<16hex volume serial>-<32hex file id>` from `GetFileInformationByHandleEx(FileIdInfo)`). Two data directories with the same profile ID and base URL never share a vault entry.
+- Vault entries are Windows Credential Manager generic credentials (`CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`) stored only by the daemon. Target names are namespaced as `auqaflow/v2/store=<store_key>/profile=<profile_id>/ref=<fresh_random_ref>` where `store_key` is the underlying directory identity (`winfs-<16hex volume serial>-<32hex file id>` from `GetFileInformationByHandleEx(FileIdInfo)`). Two data directories with the same profile ID and base URL never share a vault entry. Vault mutations (`set`/`clear`) serialize through a session-wide named kernel mutex (`Local\auqaflow-credential-vault-write-v1`) across all daemon/client processes in the session, because concurrent `CredWriteW` calls on Windows can drop newly written generic entries; reads (`CredReadW`) are not serialized.
 - Store identity verification on **every profile and credential operation**: `initialize` responses carry `store_identity`. `DaemonClient` compares it against the locally computed identity of the requested `--data-dir` (in addition to the OS executable peer check and pipe name). All six typed methods (`profile.import/list/update/delete` and `credential.set/clear`) fail closed locally with `ClientError::StoreIdentityMismatch` (CLI exit code `5`) before sending any RPC when the handshake store identity mismatches or is unverified, and also require the negotiated `profile`/`credential` capability respectively. On the daemon, **all six RPCs require the non-optional parameter `expected_store_identity`** and verify it equals the daemon's actual store identity before calling any service method: absent fields fail `-32602` and mismatches return `-32007` (`STORE_IDENTITY_MISMATCH`). Protocol 1.2 clients that filtered out the relevant capability cannot use its methods; protocol 1.0/1.1 and health-only clients are unaffected.
 - Snapshot/credential pairing and revision preconditions:
   - `ProviderProfile` carries an opaque `revision` token (`lower(hex(randomblob(16)))` in SQL) regenerated on **every** mutation and profile insertion. A→B→A endpoint edits, model updates, credential set/clear and delete/recreate all produce a new token.
@@ -376,7 +376,7 @@ cargo test -p auqaflow-daemon --locked --test profiles_faults
 
 ## Streaming provider contract and OpenAI Responses adapter (AQ-005, fixture-tested)
 
-The `openai-responses` adapter is **fixture-tested only**: verified against synthetic loopback HTTP servers with synthetic keys. It has not called the live OpenAI API and is not yet connected to daemon runs or CLI chat. Daemon runs still call `MockProvider` offline, and normal daemon/CLI operation issues no model HTTP requests. A later M2 task wires `stream` into run supervision, persistence and CLI chat.
+The `openai-responses` adapter is **fixture-tested only**: verified against synthetic loopback HTTP servers with synthetic keys. It has not called the live OpenAI API. Profile-backed `run.stream_start` and `run stream` wire `stream` into run supervision (see the AQ-006 section below); synchronous `run start` still calls the offline mock path.
 
 Contract and ownership (in `crates/core`, extended on the existing `Provider` port and `ProviderRegistry`):
 
@@ -419,13 +419,66 @@ cargo build --workspace --locked --release
 cargo run --locked --offline -p auqaflow-protocol --bin export-protocol-types -- --check
 ```
 
+## Supervised profile-backed streaming runs (protocol 1.3 / AQ-006, fixture-tested)
+
+Profile-backed streaming runs execute inside the daemon's persistent run supervisor using an explicitly selected profile and its bound credential. Daemon runs never auto-read account environment keys, never silently switch providers and never redispatch model requests after restart or ambiguous persistence failures. This task uses one normalized user message (`Message::user(prompt)`); multi-turn history and the interactive conversation loop belong to the next M2 task. The existing synchronous mock `run start` path remains unchanged.
+
+- Negotiated contract: `initialize` with `protocol_version` `{major: 1, minor: 3}` returns capability `run_stream` (1.0/1.1/1.2 clients never receive it; 1.3 clients that omit `run_stream` in requested `capabilities` do not get the two new methods). Both methods also require store identity verification (`DaemonClient` checks `store_identity_verified()` and negotiated `run_stream` locally before sending; daemon checks `expected_store_identity` == actual store identity and returns `-32007` on mismatch).
+  - `run.stream_start` params (`deny_unknown_fields`): `session_id`, `request_key` (1..=128 bytes), `prompt` (non-empty, <=16 KiB), `profile_id`, `expected_base_url` (canonical), `expected_profile_revision`, `expected_store_identity`, optional `max_output_tokens` (>0). Result: `RunStreamStartResult { run: RunInfo, created, expected_profile_revision }` — the returned `expected_profile_revision` is the revision bound into the idempotency payload (also on replay) so it can be saved for exact retries.
+  - `run.output` params: `run_id`, `after_byte` (default 0, must be a UTF-8 char boundary else `-32602`; `after_byte > total_bytes` -> `-32006`), `max_bytes` (1..=32768, default 32768). Result: `RunOutputResult` with `text`, `byte_offset`, `next_byte` (always char boundary), `total_bytes`, `has_more`, `state`, `message_status` (`in_progress`/`complete`/`partial`), `finish_reason`, `stop_reason`, `usage` (`null` when absent/disabled), `selection`, and consistent snapshot `last_event_seq` from the same read transaction.
+  - `RunInfo` optional additions (`selection: {profile_id, protocol, model, base_url}`, `finish_reason`, `usage: {input_tokens, output_tokens}`, `output_bytes`, `message_status` — `in_progress`/`complete`/`partial` on stream runs) and `EventInfo.byte_offset` are omitted from serialized JSON when `None`, so legacy mock runs/events have the exact pre-1.3 wire shape.
+- Binding, idempotency and immutable selection: admission runs inside a lifecycle-owned task in `RunService`'s lifecycle gate. Idempotency compares the canonical length-delimited payload of `(profile_id, expected_base_url, expected_profile_revision, max_output_tokens, prompt)` under `UNIQUE(session_id, request_key)`. Replays return the existing run (`created: false`) **before** profile/vault lookup, so an identical retry succeeds after profile edit, deletion, disconnect or daemon restart (and never launches another stream). Changed payloads return `-32005` (`CONFLICT`). For a new `request_key`, stale `expected_base_url` or `expected_profile_revision` returns `-32005` (`CONFLICT`), disabled `streaming` capability, unimplemented protocol adapter or missing/invalid credential fail before any network request with `-32602`. Only the durable creator launches the runner (racing starts produce one run and at most one model request). The bound model and endpoint (`snapshot.model()`, canonical `snapshot.base_url()` -> `<base>/responses` for Responses) are persisted as sanitized `selection` metadata and never change when the profile is later edited.
+- Storage and batching (migration V4): additive `ALTER TABLE` columns on `runs` and `events` plus `run_streams` (`message_id`, `message_status`, `total_bytes`, `finish_reason`) and `run_stream_segments` (`PK(run_id, byte_offset)` contiguous UTF-8 byte offsets). Each committed batch is appended to segments and `run.progress` event (`message_content` = segment text, `byte_offset` = start offset, `seq` = monotonic event sequence) in ONE `IMMEDIATE` transaction. Batches flush at 8 KiB of UTF-8 text (char-boundary split) or every 50 ms (whichever is first), bounded and promptly visible before the server sends its terminal record. `MAX_STREAM_SEGMENT_BYTES = 8 KiB` is also enforced at the SQL boundary for `append_stream_batch` and terminal `tail_text` (`InvalidStreamSegment`, rejected atomically); the capped-output path and pre-terminal pending text drain in these same bounded batches before finalizing, so every committed event fits a `limit=1` replay frame (verified over named pipes for one >4 MiB delta with escape-heavy multibyte text). Duplicate/ambiguous batch writes are idempotent by `(run_id, byte_offset)` and reconciled by reading back committed bytes before any re-append; retries are bounded (30 s budget, 50–500 ms backoff). Never persisted: API keys, vault refs, `Authorization` headers or vendor HTTP/SSE bodies.
+- Partial-output and inline snapshot bounds: terminal transitions commit bounded optional tail text, usage, `finish_reason` and state CAS in ONE transaction; terminal CAS means cancel-vs-complete has exactly one winner and at most one terminal event. `message_status` is `complete` only when the run ends `succeeded` with `finish_reason = "stop"`; all other terminal outcomes are `partial`. Full text is stored in append-only segments (replayable from events or `run.output` pages for any terminal outcome). `runs.result_text` is written only for complete inline outputs `<= 32 KiB`; partial outputs keep `result_text: null` (the assistant `messages` row still carries inline partial text `<= 32 KiB` while larger inline copies are omitted). Event pages estimate budget with worst-case JSON escaping (6x) so escape-heavy UTF-8 never overflows the 1 MiB frame budget — verified for >1.4 MiB text over real named pipes for both 1.3 and older 1.2 clients calling `session.get`/`run.get`/`run.subscribe`. Absent or `usage: false` usage stays `NULL`/`None` (never zero-filled).
+- Lifecycle, errors and recovery: profile `timeout_ms` is the adapter's absolute deadline (`provider_timeout` on expiry). `cancel_run` first registers `in_flight_cancels` atomically under the lifecycle gate only when `shutting_down` is false (after shutdown closes the gate it returns `ShuttingDown` immediately with no task, signal or storage write), then immediately signals the active runner under its per-run `dispatch_lock` (stopping producer connect/headers/body reads via `ProviderStream::cancel()` without waiting on external SQLite locks), and performs durable `cancelled` persistence and ambiguous-result read-back reconciliation in a lifecycle-owned task, so dropping/aborting the cancel caller never loses the producer signal or the durable write. Runner dispatch and cancellation are linearized on that same `dispatch_lock` after `begin_run`: a cancellation signalled before dispatch is seen under the lock and never calls `provider.stream`; a dispatch that wins the lock first is immediately cancelled by the runner's cancel branch. Each worker is supervised by an outer task holding the active guard until the inner worker `JoinHandle` finishes; a panic at `Provider::stream` entry or elsewhere in the worker is reconciled to a terminal `failed` (`stop_reason: "provider_worker_failed"`, `message_status: "partial"`, static label with no panic payload, at most one terminal event via CAS), or marks the service `degraded` if terminal persistence cannot complete. Producer-task panics surface through `ProviderStream` as `provider_unavailable`. Active admissions, in-flight client cancels and runs block daemon idle shutdown. Daemon shutdown closes admission under the same lifecycle gate and drains all in-flight starts and registered client cancels (including vault resolution, blocking-pool adapter `build` and storage admission, with shutdown rechecks after credential resolution/build and under the gate lock), then active workers and final recovery, before joining the single-writer thread and releasing `store.lock`. There is no give-up deadline that releases ownership early: the `shutdown_grace` interval (default 30 s) only re-signals cancellation, so a slow or failing drain never hands the store to a competing supervisor while work can still run. Terminal mappings:
+  - `stop` -> `succeeded`, `finish_reason: "stop"`, `message_status: "complete"`, `stop_reason: "completed"`.
+  - `max_tokens` -> run execution `succeeded`, `finish_reason: "max_tokens"`, `message_status: "partial"`, `result_text: null`, `stop_reason: "max_tokens"`, text and usage retained (token-capped output is a partial assistant message, also in `RunInfo.message_status` and CLI).
+  - `incomplete` -> `failed`, `finish_reason: "incomplete"`, `message_status: "partial"`, `stop_reason: "provider_incomplete"`.
+  - client/shutdown/provider cancel -> `cancelled`, `finish_reason: "cancelled"`, `message_status: "partial"`, `stop_reason` `cancelled_by_client`/`daemon_shutdown`/`cancelled_by_signal`/`provider_cancelled`.
+  - run output limit (default 4 MiB, `max_output_bytes`) -> explicit stop `failed`, `finish_reason: "output_limit"`, `stop_reason: "run_output_limit"`, `message_status: "partial"`, prefix up to limit preserved.
+  - provider/transport errors -> `failed`, `finish_reason: null`, `message_status: "partial"`, static sanitized `stop_reason`: `provider_timeout`, `provider_authentication_failed`, `provider_permission_denied`, `provider_rate_limited` (throttling), `provider_unavailable` (transport), `provider_invalid_request`, `provider_invalid_response`, `provider_unsupported_capability`. Earlier committed partial text remains accessible via `run.output`, events and (if <=32 KiB) assistant `messages.content`.
+  - restart recovery -> non-terminal runs on daemon startup become `interrupted` (`finish_reason: "interrupted"`, `stop_reason: "interrupted_by_daemon_restart"`, partial text retained, `run.interrupted` emitted exactly once via state CAS; zero model requests redispatched, and replaying an accepted `request_key` returns that same `interrupted` run).
+- Reconnect and dedup: `run.subscribe` long-poll pages (`after_seq`, `limit` 1..=100, `max_wait_ms` <=10000) are read on a dedicated sequential connection separate from the control connection. Dropping an in-flight RPC call future externally (as on Ctrl-C `select!`) marks `RpcConnection` unusable via a drop guard; callers must reconnect rather than reuse that socket. Reconstructing text from events: take events sorted by `seq` (dedup by `seq`, so overlapping pages/repeats never duplicate bytes), and for events with `byte_offset != null` append `message_content` (empty tail on terminal has `byte_offset == final_total`). Alternatively read `run.output` pages (consistent snapshot `last_event_seq`) and resume `run.subscribe(after_seq = last_event_seq)`. `CLI run stream`/`watch` dedup by `seq` automatically.
+- CLI commands (PowerShell; synthetic loopback mock path — no external network or keys):
+  - Build: `cargo build --workspace --locked` (puts `auqaflow.exe` and `auqaflowd.exe` in `target/debug/`).
+  - `run stream` requires `--profile-id`. By default it fetches the current profile `base_url`/`revision` on the control connection; when both `--expected-base-url` and `--expected-revision` are passed explicitly, it skips `profile_list` and calls `run.stream_start` directly, so an exact retry works after profile edit, deletion or daemon restart while fresh missing/stale selections still fail in the backend. Stderr always prints the bound run `selection` model/endpoint and original `expected_profile_revision` from the response. Watch runs on a separate subscription connection. Ctrl-C or Ctrl-Break (or `auqaflow run cancel` from a second process) sends `run.cancel` on the control connection, reconnects a fresh subscription connection and resumes from the last processed cursor to terminal without reusing a cancelled connection or duplicating text. Exit codes: `0` for `succeeded` with `complete` message status, `6` for partial (`max_tokens` included) and other non-success terminal states (`failed`/`cancelled`/`interrupted`), `3` for RPC rejection, `5` for store identity mismatch.
+  - Reproducible PowerShell session using a synthetic `mock` profile (streams `mock: <prompt>` through the real supervisor/SQLite/event path):
+
+    ```powershell
+    cargo build --workspace --locked
+    $bin = ".\target\debug\auqaflow.exe"
+    $data = Join-Path $env:TEMP "auqaflow-aq006-demo"
+    $common = @("--data-dir", $data, "--idle-grace-ms", "60000")
+    $wsId = (& $bin workspace open --path (Get-Location).Path @common | ConvertFrom-Json).workspace_id
+    $ses = (& $bin session create --workspace-id $wsId --title "stream-demo" @common | ConvertFrom-Json).session_id
+    $profFile = Join-Path $env:TEMP "aq006-mock-profile.json"
+    '{"format":"auqaflow.profile/1","id":"local-mock-stream","protocol":"mock","base_url":"http://127.0.0.1:19080","model":"mock-stream-model","timeout_ms":30000,"capabilities":{"streaming":true,"usage":true}}' | Set-Content -Path $profFile -Encoding UTF8
+    & $bin profile import --file $profFile @common
+    # Watch full streaming run to completion (or add --no-wait to print run JSON immediately):
+    & $bin run stream --session-id $ses --request-key "req-local-1" --prompt "hello streaming" --profile-id "local-mock-stream" @common
+    # Exact idempotent replay using original preconditions (survives profile edit/delete/restart):
+    $p = & $bin profile list --id "local-mock-stream" @common | ConvertFrom-Json
+    $rev = $p.profiles[0].revision
+    $base = $p.profiles[0].base_url
+    & $bin run stream --session-id $ses --request-key "req-local-1" --prompt "hello streaming" --profile-id "local-mock-stream" --expected-base-url $base --expected-revision $rev --no-wait --json @common
+    # Resume from a known event cursor in another terminal (deduplicates by seq):
+    & $bin run watch --run-id "<run_id>" --after-seq 0 @common
+    # Fetch bounded text pages / cancel from another client:
+    & $bin run output --run-id "<run_id>" --after-byte 0 --max-bytes 1024 @common
+    & $bin run cancel --run-id "<run_id>" @common
+    # NDJSON lines (started / delta / terminal) for programmatic consumption:
+    & $bin run stream --session-id $ses --request-key "req-local-2" --prompt "second turn" --profile-id "local-mock-stream" --json @common
+    ```
+
+  - For `openai-responses` streaming runs, point the profile's `base_url` to a local loopback HTTP SSE fixture (plain HTTP is permitted only for loopback by profile validation), store a synthetic key via `credential set` (masked, piped or `--from-env` variable name), and run the same `run stream` command — the daemon verifies `expected_base_url` and `expected_profile_revision` and sends credentials only as sensitive `Authorization` to that approved endpoint. The automated offline tests covering the full matrix are `cargo test --locked -p auqaflow-application --test profile_stream_runs`, `cargo test --locked -p auqaflow-daemon --test streaming_rpc_e2e` and `cargo test --locked -p auqaflow-cli --test stream_cli_e2e`.
+
 ## Workspace layout
 
 - `crates/core` (`auqaflow-core`): domain message/response and provider-profile types (`profile` module with URL/model/timeout validation and immutable `ValidatedProfileSnapshot`), `Provider` (sync `complete` and async `stream` with bounded `ProviderStream` over Tokio channels), `CredentialStore` (set/resolve/clear) and `RunStore` ports; no HTTP client, SQLite, UI or Windows dependencies.
 - `crates/application` (`auqaflow-application`): run orchestration, profile use cases and vault/DB binding coordination (`profiles` module with `ProfileService` and failure-injectable `InMemoryCredentialVault`), and synthetic test fixtures (`fixtures` module).
 - `crates/providers` (`auqaflow-providers`): deterministic offline `MockProvider` (sync + streaming), fixture-tested `OpenAiResponsesProvider` over reqwest/rustls with incremental SSE decoding, and `ProviderRegistry` / `ProviderAdapterFactory` registration and capability boundary (rejects duplicate protocol registrations and never falls back to mock for unimplemented adapters).
-- `crates/storage` (`auqaflow-storage`): SQLite adapter (bundled rusqlite, WAL, foreign keys, migrations v1 and v2 for sanitized `provider_profiles` and credential reference metadata) with supervised bounded single-writer thread and exclusive store lock.
-- `crates/protocol` (`auqaflow-protocol`): portable JSON-RPC 2.0 envelopes, 1 MiB little-endian framing, version/capability negotiation (`1.0`, `1.1`, `1.2`, store identity field) and schema/TypeScript export (no Windows APIs).
+- `crates/storage` (`auqaflow-storage`): SQLite adapter (bundled rusqlite, WAL, foreign keys, migrations v1..=v4 covering sanitized `provider_profiles`, credential reference metadata and streaming run segments) with supervised bounded single-writer thread and exclusive store lock.
+- `crates/protocol` (`auqaflow-protocol`): portable JSON-RPC 2.0 envelopes, 1 MiB little-endian framing, version/capability negotiation (`1.0`, `1.1`, `1.2`, `1.3`, store identity field) and schema/TypeScript export (no Windows APIs).
 - `crates/platform` (`auqaflow-platform`): Windows named pipes with logon-SID DACL and peer verification, volume/FileId `store_identity`, Windows Credential Manager vault adapter (`WindowsCredentialVault`), masked console input and detached process spawning.
 - `crates/client` (`auqaflow-client`): RPC connection with request-id correlation, peer checks, store-identity handshake verification before credential calls and typed profile/credential methods.
 - `apps/daemon` (`auqaflowd`): local RPC daemon process and lifecycle runner wiring `RunService` and `ProfileService` with the Windows vault (or injected test vault).
@@ -569,7 +622,7 @@ CI 说明：本仓库使用 Git SHA-256 对象格式（64 位十六进制提交�
 - 直接运行 `auqaflowd.exe` 返回退出码 `10`：该端点已有 daemon 占用首实例，客户端应连接已有实例，无需重复启动。
 - 命名管道在所属进程退出后会由内核自动销毁，不会残留 socket 文件。手动测试启动的 daemon 可在其控制台按 Ctrl+C 结束，或等待空闲宽限期自动退出。
 
-### 持久会话、mock 运行与事件重放（协议 1.1）
+### 持久会话、mock 运行与事件重放（协议 1.1，后续扩展至 1.2/1.3）
 
 daemon 使用 SQLite（`rusqlite`，内置 bundled SQLite）持久化工作区、会话、运行、消息与持久事件，启用 WAL、外键以及 `schema_migrations` 显式版本迁移。所有数据库读写都在单个受监督的写线程上执行（前接有界队列），不占用 Tokio 执行器线程。`auqaflow-core` 定义领域类型与 `RunStore` 端口，`auqaflow-application` 负责状态迁移、策略与 mock 运行监督，`auqaflow-storage` 实现存储端口。CLI 与 `auqaflow-client` 只通过 RPC 访问数据，不链接 SQLite。
 
@@ -587,7 +640,7 @@ daemon 使用 SQLite（`rusqlite`，内置 bundled SQLite）持久化工作区�
 
 #### RPC 方法、能力与事件重放
 
-协议版本升级为 `1.1`（主版本仍为 `1`）。`1.0` 客户端协商到 `1.0`，行为与原先 `initialize`/`health` 完全一致；`1.1` 客户端协商到 `1.1`。服务端能力为 `health`、`workspace`、`session`、`run`、`events`。
+协议次版本现为 `1.3`（主版本仍为 `1`）。`1.0` 客户端协商到 `1.0`（仅 `health`）；`1.1` 客户端协商到 `1.1`（`health`、`workspace`、`session`、`run`、`events`）；1.2 增加 `profile`、`credential` 能力与 `store_identity` 字段；1.3 新增 `run_stream` 能力与 `run.stream_start`、`run.output` 两个方法（见下方 AQ-006 章节）。协商到 1.0–1.2 的连接、或 1.3 请求 `capabilities` 中未包含 `run_stream` 的连接都不会收到 `run_stream` 能力，调用这两个方法返回 `METHOD_NOT_FOUND`；1.0–1.2 既有行为不变。
 
 1.1 新增方法：`workspace.open`、`session.create`、`session.list`、`session.get`、`run.start`、`run.get`、`run.cancel`、`run.subscribe`。均使用带类型的 JSON-RPC 信封、保持 1 MiB 帧上限、要求先 `initialize`，并返回结构化错误（`-32602` 参数或 ID 非法、`-32004` 不存在、`-32005` 请求键冲突、`-32006` 游标非法）。
 
@@ -696,7 +749,7 @@ Profile（模型服务配置）指定协议族、校验后的规范化 `base_url
 
 #### 凭据库命名空间、存储身份核验、代次配对与清理日志
 
-- vault 条目为 Windows 凭据管理器 Generic 凭据（`CRED_TYPE_GENERIC`、`CRED_PERSIST_LOCAL_MACHINE`），TargetName 形如 `auqaflow/v2/store=<store_key>/profile=<profile_id>/ref=<每次set新生成的随机ref>`。其中 `store_key` 为底层目录对象身份（`winfs-<16位hex卷序列号>-<32位hex文件ID>`，来自 `GetFileInformationByHandleEx(FileIdInfo)`）。不同数据目录下相同 profile ID 与 URL 的凭据完全隔离。
+- vault 条目为 Windows 凭据管理器 Generic 凭据（`CRED_TYPE_GENERIC`、`CRED_PERSIST_LOCAL_MACHINE`），TargetName 形如 `auqaflow/v2/store=<store_key>/profile=<profile_id>/ref=<每次set新生成的随机ref>`。其中 `store_key` 为底层目录对象身份（`winfs-<16位hex卷序列号>-<32位hex文件ID>`，来自 `GetFileInformationByHandleEx(FileIdInfo)`）。不同数据目录下相同 profile ID 与 URL 的凭据完全隔离。vault 写操作（`set`/`clear`）在同一会话的所有 daemon/CLI 进程间通过命名内核互斥锁（`Local\auqaflow-credential-vault-write-v1`）串行化，避免 Windows 并发 `CredWriteW` 丢失新写入的凭据条目；读取（`CredReadW`）不加锁、保持并发。
 - **所有 profile 与凭据方法**的 store identity 核验：`initialize` 返回 `store_identity`；`DaemonClient` 的全部 6 个 profile/credential 方法在握手身份与本地目录对象身份不一致或未验证时，在发送任何 RPC 前直接 fail-closed 返回 `StoreIdentityMismatch`（CLI 退出码 `5`），并检查对应的 `profile`/`credential` capability 已协商。daemon 端对全部 6 个 RPC 强制要求非可选参数 `expected_store_identity` 并与本进程真实 store identity 比对：缺字段返回 `-32602`，不匹配返回 `-32007`（`STORE_IDENTITY_MISMATCH`），均在调用服务前拦截。1.0/1.1 和纯 health 客户端不受影响。
 - 快照/凭据配对与 `revision` 前置条件：
   - 每个 profile 带 `revision` 不透明令牌（SQL `lower(hex(randomblob(16)))`），每次配置或凭据变更及重建都会更新；A→B→A 端点改回也无法绕过。
@@ -766,7 +819,7 @@ cargo test -p auqaflow-daemon --locked --test profiles_faults
 
 ### 流式 Provider 契约与 OpenAI Responses 适配器（AQ-005，fixture-tested）
 
-`openai-responses` 适配器目前仅通过 **fixture-tested**（合成回环 HTTP fixture）验证：所有请求只发往本机回环地址、使用合成密钥，未访问真实 OpenAI API，也尚未接入 daemon 持久运行与 CLI 对话。现有 daemon 运行仍离线调用 `MockProvider`，正常运行路径不会产生隐式模型 HTTP 请求。下一条 M2 任务再把 `stream` 接入运行监督、持久化与 CLI 对话。
+`openai-responses` 适配器目前仅通过 **fixture-tested**（合成回环 HTTP fixture）验证：所有请求只发往本机回环地址、使用合成密钥，未访问真实 OpenAI API。基于 profile 的 `run.stream_start` 与 `run stream` 已把 `stream` 接入运行监督（见下方 AQ-006 章节）；同步 `run start` 仍走离线 mock 路径。
 
 端口与所有权（扩展既有 `Provider` 与 `ProviderRegistry`，位于 `crates/core`）：
 
@@ -806,13 +859,66 @@ cargo build --workspace --locked --release
 cargo run --locked --offline -p auqaflow-protocol --bin export-protocol-types -- --check
 ```
 
+### 基于模型配置的后台监督式流式运行（协议 1.3 / AQ-006，fixture-tested）
+
+基于配置档案的流式运行在 daemon 持久运行监督器内执行，显式绑定所选 profile 及其凭据。daemon 绝不自动读取环境变量中的账号密钥、绝不静默切换 provider，重启或模糊落盘失败后也绝不自动重发模型请求。本任务只使用单条标准用户消息（`Message::user(prompt)`），多轮历史与交互对话循环属于下一个 M2 任务；既有同步 `run start` mock 路径保持不变。
+
+- 协商契约：`initialize` 携带 `{major: 1, minor: 3}` 时返回 `run_stream` 能力（1.0/1.1/1.2 连接不会收到；1.3 若请求 `capabilities` 中未列 `run_stream` 也拿不到两个新方法）。`DaemonClient` 在本地先检查 `store_identity_verified()` 与已协商的 `run_stream` 能力，daemon 端核对 `expected_store_identity` 等于实际 store identity，不一致返回 `-32007`。
+  - `run.stream_start` 参数（`deny_unknown_fields`）：`session_id`、`request_key`（1..=128 B）、`prompt`（非空且 <=16 KiB）、`profile_id`、`expected_base_url`（规范化）、`expected_profile_revision`、`expected_store_identity` 以及可选 `max_output_tokens`（>0）。返回 `RunStreamStartResult { run, created, expected_profile_revision }`；返回的 `expected_profile_revision` 是写入幂等负载的 revision（重放时同样返回），便于保存后发起精确重试。
+  - `run.output` 参数：`run_id`、`after_byte`（默认 0，必须落在 UTF-8 字符边界上，否则 `-32602`；`after_byte > total_bytes` 返回 `-32006`）、`max_bytes`（1..=32768，默认 32768）。返回 `RunOutputResult`：`text`、`byte_offset`、`next_byte`（始终为字符边界）、`total_bytes`、`has_more`、`state`、`message_status`（`in_progress`/`complete`/`partial`）、`finish_reason`、`stop_reason`、`usage`（无则 `null`）、`selection` 以及同一读事务内的快照游标 `last_event_seq`。
+  - `RunInfo` 新增可选字段（`selection`、`finish_reason`、`usage`、`output_bytes`、`message_status`——流式运行取 `in_progress`/`complete`/`partial`）和 `EventInfo.byte_offset` 在 `None` 时不序列化，因此旧 mock 运行/事件的线上 JSON 与 1.2 完全一致。
+- 绑定、幂等与不可变选择：准入在 `RunService` 生命周期门的受监督任务中执行。幂等比较使用长度定界的规范负载 `(profile_id, expected_base_url, expected_profile_revision, max_output_tokens, prompt)` 加 `UNIQUE(session_id, request_key)`。重复请求在查 profile/vault **之前**先返回已有运行（`created: false`），因此相同重试在 profile 编辑、删除、断连或 daemon 重启后仍返回同一 run，且绝不会再次启动流。改动负载返回 `-32005`（`CONFLICT`）。新 `request_key` 下，`expected_base_url`/`expected_profile_revision` 过期返回 `-32005`（`CONFLICT`）；`streaming` 能力关闭、协议适配器未实现、凭据缺失或非法都在任何网络请求之前以 `-32602` 拒绝。只有持久化创建者启动 runner（并发竞争只产生一个 run、至多一次模型请求）。绑定的模型与端点（`snapshot.model()`、规范化 `snapshot.base_url()`，Responses 拼接为 `<base>/responses`）作为脱敏 `selection` 元数据持久化，之后编辑 profile 不会改变已受理运行的选择。
+- 存储与批处理（迁移 V4）：`runs` 与 `events` 上增量加列，新建 `run_streams`（`message_id`、`message_status`、`total_bytes`、`finish_reason`）与 `run_stream_segments`（`PK(run_id, byte_offset)` 连续 UTF-8 字节偏移）。每个提交的批次在同一 `IMMEDIATE` 事务内追加段与 `run.progress` 事件（`message_content` 为该段文本、`byte_offset` 为起始偏移、`seq` 单调递增），达到 8 KiB 文本（按字符边界切分）或每 50 ms 即刷新，有界且能在服务端发终态前及时观察到增量。SQL 边界对 `append_stream_batch` 与终态 `tail_text` 同样强制 `MAX_STREAM_SEGMENT_BYTES = 8 KiB` 上限（超限以 `InvalidStreamSegment` 原子拒绝）；输出超限分支与终态前的残余缓冲都按同一有界批次排空后再终结，保证每条已提交事件都能放进 `limit=1` 的回放帧（已在命名管道上用单条 >4 MiB 且含转义多字节字符的 delta 验证）。重复或结果模糊的批量写入按 `(run_id, byte_offset)` 幂等，并在重发前先读回已提交字节核对；重试有界（30 s 预算、50–500 ms 退避）。绝不落盘 API 密钥、vault 引用、`Authorization` 头或厂商 HTTP/SSE 原文。
+- 部分输出与内联快照上限：终态事务一次性原子提交有界尾部文本（若有）、usage、`finish_reason` 与状态 CAS，取消与完成并发竞争只有一个赢家、至多一个终态事件。只有以 `succeeded` 结束且 `finish_reason = "stop"` 时 `message_status` 才为 `complete`，其余终态一律为 `partial`。完整文本保存在只追加段表中（任意终态后均可通过 `run.output` 或事件回放读取）。`runs.result_text` 只在完整结果且 <= 32 KiB 时写入；部分结果的 `result_text` 保持 `null`（<=32 KiB 时 `messages` 助手行仍保存部分文本，更大则省略内联行）。事件分页按最坏 6 倍 JSON 转义估算预算，转义密集的多字节 UTF-8 也不会撑破 1 MiB 帧上限——已在真实命名管道上对 >1.4 MiB 文本验证 1.3 客户端与旧 1.2 客户端的 `session.get`/`run.get`/`run.subscribe` 均可正常读取。未提供或 `usage: false` 时 usage 保持 `NULL`/`None`，不伪造 0。
+- 生命周期、错误与恢复映射：profile `timeout_ms` 为适配器绝对期限（超时 `stop_reason` 为 `provider_timeout`）。`cancel_run` 先在生命周期门内原子检查 `shutting_down` 并登记 `in_flight_cancels`（关闸后到达的取消直接返回 `ShuttingDown`，不发信号、不建任务、不写存储），随后立即在每个 run 的 `dispatch_lock` 下向活跃 runner 发出取消信号（不等待外部 SQLite 写锁，立刻通过 `ProviderStream::cancel()` 中断建连/响应头/响应体读取），再由生命周期自有任务持久化 `cancelled` 并对模糊存储错误做读回对账——调用方 future 被丢弃或中止也不会丢失 producer 信号或持久写入。runner 在 `begin_run` 返回后与取消信号在同一个 `dispatch_lock` 上线性化：先于派发获得锁的取消会被观察到且不调用 `provider.stream`；先获得锁的派发会被随后的取消分支立即取消。每个 worker 由持有活跃守卫的外层任务 await 其 `JoinHandle`：若 `Provider::stream` 入口或 worker 内部发生 panic，外层通过终态 CAS 持久化一次脱敏的 `failed`（静态 `stop_reason: "provider_worker_failed"`、`message_status: "partial"`，绝不携带 panic 原文），若终态持久化无法完成则标记 `degraded`。生产者任务 panic 由 `ProviderStream` 转为 `provider_unavailable` 终态。活跃准入、在途客户端取消和活跃运行都阻止 daemon 空闲退出。daemon 关停在同一把生命周期门上关闭准入，先排空全部在途启动与已登记的客户端取消任务（含 vault 解析、阻塞池中的适配器 `build` 与存储准入；在凭据解析后、构建后及持锁注册时都复查 `shutting_down`），再排空活跃 worker 并执行最终恢复后，才停止单写线程并释放 `store.lock`。不存在放弃所有权式超时：`shutdown_grace` 间隔（默认 30 s）只重发取消信号而持续等待，慢排空或排空失败绝不会在工作仍可能执行时把存储交给竞争的 supervisor。终态映射：
+  - `stop` -> `succeeded`，`finish_reason: "stop"`，`message_status: "complete"`，`stop_reason: "completed"`。
+  - `max_tokens` -> 运行执行状态 `succeeded`，`finish_reason: "max_tokens"`，`message_status: "partial"`，`result_text: null`，`stop_reason: "max_tokens"`，文本与 usage 保留（达到 token 上限表示助手消息未完整，`RunInfo.message_status`、`run.output` 与 CLI 均明确标为 `partial`）。
+  - `incomplete` -> `failed`，`finish_reason: "incomplete"`，`message_status: "partial"`，`stop_reason: "provider_incomplete"`。
+  - 客户端/关停/provider 取消 -> `cancelled`，`finish_reason: "cancelled"`，`message_status: "partial"`，`stop_reason` 为 `cancelled_by_client`/`daemon_shutdown`/`cancelled_by_signal`/`provider_cancelled`。
+  - 输出字节上限（默认 4 MiB `max_output_bytes`）-> 显式停止为 `failed`，`finish_reason: "output_limit"`，`stop_reason: "run_output_limit"`，`message_status: "partial"`，保留截至上限的部分前缀。
+  - provider/传输错误 -> `failed`，`finish_reason: null`，`message_status: "partial"`，静态脱敏 `stop_reason`：`provider_timeout`、`provider_authentication_failed`、`provider_permission_denied`、`provider_rate_limited`（限流）、`provider_unavailable`（传输）、`provider_invalid_request`、`provider_invalid_response`、`provider_unsupported_capability`。此前已落盘的部分文本仍可通过 `run.output`、事件及（<=32 KiB 时）`messages` 读取。
+  - 重启恢复 -> 启动时非终态运行转为 `interrupted`（`finish_reason: "interrupted"`、`stop_reason: "interrupted_by_daemon_restart"`，保留部分文本，通过状态 CAS 恰好发出一次 `run.interrupted`；不重发模型请求，重放已受理 `request_key` 返回同一个 `interrupted` run）。
+- 重连与去重：`run.subscribe` 游标长轮询（`after_seq`、`limit` 1..=100、`max_wait_ms` <=10000）在独立于控制连接的专用顺序连接上执行。外部丢弃在途 RPC future（如 Ctrl-C 的 `select!` 分支）会通过 Drop 守卫把该 `RpcConnection` 标记为不可用，后续必须重连而不能复用旧套接字。从事件重建文本：按 `seq` 排序并按 `seq` 去重（重叠拉取不会重复字节），对 `byte_offset` 非空的事件追加 `message_content`（无尾部文本的终态事件 `byte_offset` 等于总字节数）；也可先读 `run.output` 分页（同一只读事务快照 `last_event_seq`）再从 `after_seq = last_event_seq` 订阅。CLI `run stream`/`watch` 已按 `seq` 自动去重。
+- CLI 命令（PowerShell；合成回环 mock 路径，无需外部网络或密钥）：
+  - 先构建：`cargo build --workspace --locked`（生成 `target/debug/auqaflow.exe` 与 `auqaflowd.exe`）。
+  - `run stream` 强制要求 `--profile-id`。默认在控制连接上实时查当前 profile 的 `base_url`/`revision`；若同时显式传入 `--expected-base-url` 与 `--expected-revision`，则跳过 `profile_list` 直接调用 `run.stream_start`，因此 profile 编辑、删除或 daemon 重启后仍可精确重放，而缺档案/过期前置条件的新请求仍在后端失败。stderr 始终打印响应中已绑定的 `selection` model/endpoint 与原始 `expected_profile_revision`。订阅在独立连接上进行。Ctrl-C 或 Ctrl-Break（或另一进程执行 `auqaflow run cancel`）在控制连接发送取消、重连新的订阅连接并从上次已处理游标继续读取到终态，不复用被取消的旧连接也不重复文本。退出码：`succeeded` 且 `message_status=complete` 为 `0`，部分结果（含 `max_tokens`）及其余非成功终态（`failed`/`cancelled`/`interrupted`）为 `6`，RPC 拒绝为 `3`，store identity 不匹配为 `5`。
+  - 可直接运行的 PowerShell 示例（使用合成 `mock` profile，经真实监督器/SQLite/事件链路流出 `mock: <prompt>`）：
+
+    ```powershell
+    cargo build --workspace --locked
+    $bin = ".\target\debug\auqaflow.exe"
+    $data = Join-Path $env:TEMP "auqaflow-aq006-demo"
+    $common = @("--data-dir", $data, "--idle-grace-ms", "60000")
+    $wsId = (& $bin workspace open --path (Get-Location).Path @common | ConvertFrom-Json).workspace_id
+    $ses = (& $bin session create --workspace-id $wsId --title "stream-demo" @common | ConvertFrom-Json).session_id
+    $profFile = Join-Path $env:TEMP "aq006-mock-profile.json"
+    '{"format":"auqaflow.profile/1","id":"local-mock-stream","protocol":"mock","base_url":"http://127.0.0.1:19080","model":"mock-stream-model","timeout_ms":30000,"capabilities":{"streaming":true,"usage":true}}' | Set-Content -Path $profFile -Encoding UTF8
+    & $bin profile import --file $profFile @common
+    # 启动并持续显示增量直到终态（加 --no-wait 则只打印启动 JSON 立即返回）：
+    & $bin run stream --session-id $ses --request-key "req-local-1" --prompt "hello streaming" --profile-id "local-mock-stream" @common
+    # 用原始前置条件做精确幂等重试（profile 编辑/删除/重启后同样有效）：
+    $p = & $bin profile list --id "local-mock-stream" @common | ConvertFrom-Json
+    $rev = $p.profiles[0].revision
+    $base = $p.profiles[0].base_url
+    & $bin run stream --session-id $ses --request-key "req-local-1" --prompt "hello streaming" --profile-id "local-mock-stream" --expected-base-url $base --expected-revision $rev --no-wait --json @common
+    # 另一终端从已知事件游标恢复（按 seq 去重）：
+    & $bin run watch --run-id "<run_id>" --after-seq 0 @common
+    # 拉取有界文本分页 / 从另一客户端取消：
+    & $bin run output --run-id "<run_id>" --after-byte 0 --max-bytes 1024 @common
+    & $bin run cancel --run-id "<run_id>" @common
+    # NDJSON 行输出（started / delta / terminal）供程序消费：
+    & $bin run stream --session-id $ses --request-key "req-local-2" --prompt "second turn" --profile-id "local-mock-stream" --json @common
+    ```
+
+  - 对 `openai-responses` 流式运行，把 profile 的 `base_url` 指向本机回环 HTTP SSE fixture（profile 校验仅允许回环 HTTP），用 `credential set`（掩码、管道或 `--from-env` 变量名）写入合成密钥后执行相同 `run stream` 命令——daemon 会核对 `expected_base_url` 与 `expected_profile_revision`，并仅把凭据作为敏感 `Authorization` 头发往批准端点。覆盖完整矩阵的离线自动化测试命令：`cargo test --locked -p auqaflow-application --test profile_stream_runs`、`cargo test --locked -p auqaflow-daemon --test streaming_rpc_e2e`、`cargo test --locked -p auqaflow-cli --test stream_cli_e2e`。
+
 ### 目录结构
 
 - `crates/core`（`auqaflow-core`）：消息与响应领域类型、provider profile 模型（`profile` 模块含 URL/模型/超时校验与不可变 `ValidatedProfileSnapshot`），以及 `Provider`（同步 `complete` 与基于 Tokio 有界通道的异步 `ProviderStream`）、`CredentialStore`（set/resolve/clear）和 `RunStore` 端口；不含 HTTP 客户端、SQLite、UI 或 Windows API。
 - `crates/application`（`auqaflow-application`）：运行编排与 profile 用例和 vault/DB 绑定协调（`profiles` 模块含 `ProfileService` 与可注入故障的 `InMemoryCredentialVault`），以及合成测试 fixture（`fixtures` 模块）。
 - `crates/providers`（`auqaflow-providers`）：确定性离线 `MockProvider`（同步与流式）、基于 reqwest/rustls 且仅经 fixture 测试的 `OpenAiResponsesProvider` 与增量 SSE 解码，以及 `ProviderRegistry` / `ProviderAdapterFactory` 注册与能力分派边界（拒绝重复协议注册，未实现适配器绝不回退到 mock）。
-- `crates/storage`（`auqaflow-storage`）：SQLite 适配器（bundled rusqlite、WAL、外键、迁移 v1 与 profile 表迁移 v2），含受监督的有界单写线程与 store 独占锁。
-- `crates/protocol`（`auqaflow-protocol`）：跨平台 JSON-RPC 2.0 信封、1 MiB 小端分帧、版本与 capability 协商（1.0/1.1/1.2 与 store identity 字段）及 Schema/TypeScript 导出（不含 Windows API）。
+- `crates/storage`（`auqaflow-storage`）：SQLite 适配器（bundled rusqlite、WAL、外键、迁移 v1..=v4：profile/凭据引用元数据与流式运行段表），含受监督的有界单写线程与 store 独占锁。
+- `crates/protocol`（`auqaflow-protocol`）：跨平台 JSON-RPC 2.0 信封、1 MiB 小端分帧、版本与 capability 协商（1.0/1.1/1.2/1.3 与 store identity 字段）及 Schema/TypeScript 导出（不含 Windows API）。
 - `crates/platform`（`auqaflow-platform`）：带 logon SID DACL 的 Windows 命名管道与进程对端校验、基于卷序列号/FileId 的 `store_identity`、Windows 凭据管理器适配器（`WindowsCredentialVault`）、控制台掩码输入与分离进程启动。
 - `crates/client`（`auqaflow-client`）：带请求 ID 关联、对端校验、凭据调用前 store identity 握手核验及 profile/credential 类型化方法的 RPC 客户端。
 - `apps/daemon`（`auqaflowd`）：本地 RPC daemon 进程与生命周期循环，将 `RunService` 与 `ProfileService` 接入 Windows vault（或测试注入 vault）。

@@ -5,7 +5,12 @@ use rusqlite::Connection;
 
 use auqaflow_core::StorageError;
 
-const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2), (3, MIGRATION_V3)];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, MIGRATION_V1),
+    (2, MIGRATION_V2),
+    (3, MIGRATION_V3),
+    (4, MIGRATION_V4),
+];
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE workspaces (
@@ -68,6 +73,8 @@ CREATE TABLE events (
 
 pub const MIGRATION_V1_SQL: &str = MIGRATION_V1;
 pub const MIGRATION_V2_SQL: &str = MIGRATION_V2;
+pub const MIGRATION_V3_SQL: &str = MIGRATION_V3;
+pub const MIGRATION_V4_SQL: &str = MIGRATION_V4;
 
 const MIGRATION_V2: &str = r#"
 CREATE TABLE provider_profiles (
@@ -110,6 +117,38 @@ INSERT INTO vault_ref_journal (ref_suffix, profile_id, state, created_at_ms, upd
 SELECT credential_ref, id, 'active', created_at_ms, updated_at_ms
 FROM provider_profiles
 WHERE credential_ref IS NOT NULL;
+"#;
+
+const MIGRATION_V4: &str = r#"
+ALTER TABLE runs ADD COLUMN selection_profile_id TEXT;
+ALTER TABLE runs ADD COLUMN selection_protocol TEXT;
+ALTER TABLE runs ADD COLUMN selection_model TEXT;
+ALTER TABLE runs ADD COLUMN selection_base_url TEXT;
+ALTER TABLE runs ADD COLUMN finish_reason TEXT;
+ALTER TABLE runs ADD COLUMN input_tokens INTEGER;
+ALTER TABLE runs ADD COLUMN output_tokens INTEGER;
+ALTER TABLE runs ADD COLUMN output_bytes INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE events ADD COLUMN byte_offset INTEGER;
+
+CREATE TABLE run_streams (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL UNIQUE,
+    message_status TEXT NOT NULL CHECK(message_status IN ('in_progress','complete','partial')),
+    total_bytes INTEGER NOT NULL DEFAULT 0 CHECK(total_bytes >= 0),
+    finish_reason TEXT
+);
+
+CREATE TABLE run_stream_segments (
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    byte_offset INTEGER NOT NULL CHECK(byte_offset >= 0),
+    byte_len INTEGER NOT NULL CHECK(byte_len > 0),
+    content TEXT NOT NULL,
+    event_seq INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(run_id, byte_offset),
+    UNIQUE(run_id, event_seq)
+);
 "#;
 
 pub fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {

@@ -734,6 +734,7 @@ async fn run_supervised_credential_set<S: RunStore + 'static>(
 }
 
 fn parse_import_document(raw: &str) -> Result<NewProfile, ServiceError> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     if raw.len() > MAX_PROFILE_IMPORT_BYTES {
         return Err(ServiceError::InvalidInput(
             "profile import exceeds size limit",

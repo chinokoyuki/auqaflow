@@ -2,7 +2,7 @@ mod migrations;
 mod profile_sql;
 mod sql;
 
-pub use migrations::{MIGRATION_V1_SQL, MIGRATION_V2_SQL};
+pub use migrations::{MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATION_V3_SQL, MIGRATION_V4_SQL};
 
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
@@ -13,9 +13,10 @@ use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use auqaflow_core::{
-    CreateRunParams, EventPage, NewProfile, ProfileDuplicateMode, ProfileImportStorageResult,
-    ProfileUpdateStorageResult, ProfileUpdateValues, ProviderProfile, Run, RunId, RunState,
-    RunStore, Session, SessionId, StartRunRecord, StorageError, StoredMessage, VaultJournalEntry,
+    CreateRunParams, CreateStreamRunParams, EventPage, NewProfile, ProfileDuplicateMode,
+    ProfileImportStorageResult, ProfileUpdateStorageResult, ProfileUpdateValues, ProviderProfile,
+    Run, RunId, RunState, RunStore, Session, SessionId, StartRunRecord, StorageError,
+    StoredMessage, StreamBatchCommit, StreamFinalizeRequest, StreamOutputPage, VaultJournalEntry,
     Workspace, WorkspaceId,
 };
 
@@ -302,6 +303,52 @@ impl RunStore for SqliteStore {
         self.write_job(move |conn| sql::start_run_sql(conn, &params, "run.queued"))
     }
 
+    fn get_run_by_key(
+        &self,
+        session_id: SessionId,
+        request_key: &str,
+    ) -> impl std::future::Future<Output = Result<Option<Run>, StorageError>> + Send {
+        let request_key = request_key.to_owned();
+        self.query_job(move |conn| sql::get_run_by_key_sql(conn, &session_id, &request_key))
+    }
+
+    fn start_stream_run_record(
+        &self,
+        params: CreateStreamRunParams,
+    ) -> impl std::future::Future<Output = Result<StartRunRecord, StorageError>> + Send {
+        self.write_job(move |conn| sql::start_stream_run_sql(conn, &params))
+    }
+
+    fn append_stream_batch(
+        &self,
+        run_id: RunId,
+        byte_offset: u64,
+        text: String,
+        now_ms: i64,
+    ) -> impl std::future::Future<Output = Result<StreamBatchCommit, StorageError>> + Send {
+        self.write_job(move |conn| {
+            sql::append_stream_batch_sql(conn, &run_id, byte_offset, &text, now_ms)
+        })
+    }
+
+    fn finalize_stream_run(
+        &self,
+        request: StreamFinalizeRequest,
+    ) -> impl std::future::Future<Output = Result<Run, StorageError>> + Send {
+        self.write_job(move |conn| sql::finalize_stream_run_sql(conn, &request))
+    }
+
+    fn get_stream_output_page(
+        &self,
+        run_id: RunId,
+        after_byte: u64,
+        max_bytes: usize,
+    ) -> impl std::future::Future<Output = Result<StreamOutputPage, StorageError>> + Send {
+        self.query_job(move |conn| {
+            sql::get_stream_output_page_sql(conn, &run_id, after_byte, max_bytes)
+        })
+    }
+
     fn begin_run(
         &self,
         run_id: RunId,
@@ -321,6 +368,10 @@ impl RunStore for SqliteStore {
                 message_content: None,
                 insert_message: false,
                 now_ms,
+                stream_segment_text: None,
+                stream_finish_reason: None,
+                input_tokens: None,
+                output_tokens: None,
             };
             sql::transition_run_sql(conn, &run_id, &spec)
         })
@@ -346,6 +397,10 @@ impl RunStore for SqliteStore {
                 message_content: None,
                 insert_message: false,
                 now_ms,
+                stream_segment_text: None,
+                stream_finish_reason: None,
+                input_tokens: None,
+                output_tokens: None,
             };
             sql::transition_run_sql(conn, &run_id, &spec)
         })
@@ -371,6 +426,10 @@ impl RunStore for SqliteStore {
                 message_content: Some(assistant_text),
                 insert_message: true,
                 now_ms,
+                stream_segment_text: None,
+                stream_finish_reason: None,
+                input_tokens: None,
+                output_tokens: None,
             };
             sql::transition_run_sql(conn, &run_id, &spec)
         })
@@ -396,6 +455,10 @@ impl RunStore for SqliteStore {
                 message_content: None,
                 insert_message: false,
                 now_ms,
+                stream_segment_text: None,
+                stream_finish_reason: None,
+                input_tokens: None,
+                output_tokens: None,
             };
             sql::transition_run_sql(conn, &run_id, &spec)
         })

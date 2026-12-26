@@ -208,3 +208,95 @@ async fn unsolicited_frame_between_calls_is_discarded_and_fragmented_response_ma
     );
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn externally_cancelled_partial_write_requires_new_connection() {
+    let (client_side, mut server_side) = tokio::io::duplex(64);
+    let mut conn = RpcConnection::new(client_side, MAX_FRAME_BYTES, Duration::from_secs(5));
+
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(30),
+        conn.call::<Value>("stream", Some(json!({ "data": "x".repeat(4096) }))),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "call should still be blocked after 30 ms"
+    );
+
+    let mut written = [0u8; 128];
+    let n = tokio::time::timeout(Duration::from_millis(200), server_side.read(&mut written))
+        .await
+        .expect("partial request bytes readable")
+        .unwrap();
+    assert_eq!(
+        n, 64,
+        "exactly one duplex buffer of request bytes was written"
+    );
+
+    let next = tokio::time::timeout(
+        Duration::from_millis(200),
+        conn.call::<Value>("health", Some(json!({}))),
+    )
+    .await
+    .expect("next call must fail immediately without waiting for timeout");
+    assert!(matches!(next, Err(ClientError::ConnectionUnusable)));
+}
+
+#[tokio::test]
+async fn externally_cancelled_partial_response_read_requires_new_connection() {
+    let (client_side, mut server_side) = tokio::io::duplex(8192);
+    let mut conn = RpcConnection::new(client_side, MAX_FRAME_BYTES, Duration::from_secs(5));
+
+    let server = tokio::spawn(async move {
+        let req = read_one_request(&mut server_side).await;
+        let response = RpcResponse::success(Some(req.id), json!({ "text": "y".repeat(2048) }));
+        let frame = encode_frame(&response.to_bytes().unwrap(), MAX_FRAME_BYTES).unwrap();
+        server_side.write_all(&frame[..40]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = server_side.write_all(&frame[40..]).await;
+    });
+
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(80),
+        conn.call::<Value>("run.subscribe", Some(json!({ "after_seq": 0 }))),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "read of remaining response must be pending"
+    );
+
+    let next = tokio::time::timeout(
+        Duration::from_millis(200),
+        conn.call::<Value>("health", Some(json!({}))),
+    )
+    .await
+    .expect("next call must fail immediately");
+    assert!(matches!(next, Err(ClientError::ConnectionUnusable)));
+    server.abort();
+}
+
+#[tokio::test]
+async fn interrupted_frame_eof_is_unusable_for_subsequent_calls() {
+    let (client_side, mut server_side) = tokio::io::duplex(8192);
+    let mut conn = RpcConnection::new(client_side, MAX_FRAME_BYTES, Duration::from_secs(2));
+
+    let server = tokio::spawn(async move {
+        let _req = read_one_request(&mut server_side).await;
+        let response = RpcResponse::success(Some(RequestId::Number(1)), json!({ "ok": true }));
+        let frame = encode_frame(&response.to_bytes().unwrap(), MAX_FRAME_BYTES).unwrap();
+        server_side.write_all(&frame[..10]).await.unwrap();
+        drop(server_side);
+    });
+
+    assert!(matches!(
+        conn.call::<Value>("first", None).await,
+        Err(ClientError::TruncatedFrame)
+    ));
+    assert!(matches!(
+        conn.call::<Value>("second", None).await,
+        Err(ClientError::ConnectionUnusable)
+    ));
+    server.await.unwrap();
+}

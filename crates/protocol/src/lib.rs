@@ -22,19 +22,20 @@ pub use profiles::{
 };
 pub use runs::{
     EventInfo, MessageInfo, RunCancelParams, RunCancelResult, RunGetParams, RunGetResult, RunInfo,
-    RunStartParams, RunStartResult, RunStateWire, RunSubscribeParams, RunSubscribeResult,
-    SessionCreateParams, SessionGetParams, SessionGetResult, SessionInfo, SessionListParams,
-    SessionListResult, WorkspaceInfo, WorkspaceOpenParams,
+    RunOutputParams, RunOutputResult, RunSelectionInfo, RunStartParams, RunStartResult,
+    RunStateWire, RunStreamStartParams, RunStreamStartResult, RunSubscribeParams,
+    RunSubscribeResult, SessionCreateParams, SessionGetParams, SessionGetResult, SessionInfo,
+    SessionListParams, SessionListResult, TokenUsageInfo, WorkspaceInfo, WorkspaceOpenParams,
 };
 pub use session::{HealthSnapshot, ProtocolSession, ServerIdentity};
 pub use types::{
-    CAP_CREDENTIAL, CAP_EVENTS, CAP_HEALTH, CAP_PROFILE, CAP_RUN, CAP_SESSION, CAP_WORKSPACE,
-    CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD, DEFAULT_MAX_FRAME_BYTES, HEALTH_METHOD,
-    HealthParams, HealthResult, HealthStatus, INITIALIZE_METHOD, InitializeParams,
+    CAP_CREDENTIAL, CAP_EVENTS, CAP_HEALTH, CAP_PROFILE, CAP_RUN, CAP_RUN_STREAM, CAP_SESSION,
+    CAP_WORKSPACE, CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD, DEFAULT_MAX_FRAME_BYTES,
+    HEALTH_METHOD, HealthParams, HealthResult, HealthStatus, INITIALIZE_METHOD, InitializeParams,
     InitializeResult, MAX_FRAME_BYTES, PROFILE_DELETE_METHOD, PROFILE_IMPORT_METHOD,
     PROFILE_LIST_METHOD, PROFILE_UPDATE_METHOD, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    PROTOCOL_VERSION_1_0, PROTOCOL_VERSION_1_1, PROTOCOL_VERSION_1_2, ProtocolLimits,
-    ProtocolVersion, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_START_METHOD, RUN_SUBSCRIBE_METHOD,
-    SERVER_CAPABILITIES, SESSION_CREATE_METHOD, SESSION_GET_METHOD, SESSION_LIST_METHOD,
-    WORKSPACE_OPEN_METHOD,
+    PROTOCOL_VERSION_1_0, PROTOCOL_VERSION_1_1, PROTOCOL_VERSION_1_2, PROTOCOL_VERSION_1_3,
+    ProtocolLimits, ProtocolVersion, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_OUTPUT_METHOD,
+    RUN_START_METHOD, RUN_STREAM_START_METHOD, RUN_SUBSCRIBE_METHOD, SERVER_CAPABILITIES,
+    SESSION_CREATE_METHOD, SESSION_GET_METHOD, SESSION_LIST_METHOD, WORKSPACE_OPEN_METHOD,
 };

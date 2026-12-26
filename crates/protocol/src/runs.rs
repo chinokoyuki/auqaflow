@@ -106,6 +106,20 @@ pub struct MessageInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunSelectionInfo {
+    pub profile_id: String,
+    pub protocol: String,
+    pub model: String,
+    pub base_url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenUsageInfo {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunInfo {
     pub run_id: String,
     pub session_id: String,
@@ -118,6 +132,16 @@ pub struct RunInfo {
     pub started_at_ms: Option<i64>,
     pub finished_at_ms: Option<i64>,
     pub last_event_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<RunSelectionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsageInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -170,6 +194,8 @@ pub struct EventInfo {
     pub message_role: Option<String>,
     pub message_content: Option<String>,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_offset: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -187,4 +213,55 @@ pub struct RunSubscribeResult {
     pub next_cursor: u64,
     pub tail_seq: u64,
     pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunStreamStartParams {
+    pub session_id: String,
+    pub request_key: String,
+    pub prompt: String,
+    pub profile_id: String,
+    pub expected_base_url: String,
+    pub expected_profile_revision: String,
+    pub expected_store_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunStreamStartResult {
+    pub run: RunInfo,
+    pub created: bool,
+    pub expected_profile_revision: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunOutputParams {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_byte: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunOutputResult {
+    pub run_id: String,
+    pub message_id: i64,
+    pub state: RunStateWire,
+    pub message_status: String,
+    pub finish_reason: Option<String>,
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsageInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<RunSelectionInfo>,
+    pub text: String,
+    pub byte_offset: u64,
+    pub next_byte: u64,
+    pub total_bytes: u64,
+    pub has_more: bool,
+    pub last_event_seq: u64,
 }

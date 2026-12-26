@@ -68,16 +68,14 @@ impl RpcConnection {
         let bytes = request.to_bytes().map_err(ClientError::Encode)?;
         let frame = encode_frame(&bytes, self.max_frame_bytes)?;
 
+        let mut guard = ExchangeGuard {
+            unusable: &mut self.unusable,
+            completed: false,
+        };
         match tokio::time::timeout(timeout, self.writer.write_all(&frame)).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                self.unusable = true;
-                return Err(ClientError::Io(error));
-            }
-            Err(_) => {
-                self.unusable = true;
-                return Err(ClientError::Timeout("request write"));
-            }
+            Ok(Err(error)) => return Err(ClientError::Io(error)),
+            Err(_) => return Err(ClientError::Timeout("request write")),
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
@@ -86,21 +84,16 @@ impl RpcConnection {
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                self.unusable = true;
                 return Err(ClientError::Timeout("RPC response"));
             }
             let read_result =
                 match tokio::time::timeout(remaining, self.reader.read(&mut read_buf)).await {
                     Ok(result) => result,
-                    Err(_) => {
-                        self.unusable = true;
-                        return Err(ClientError::Timeout("RPC response"));
-                    }
+                    Err(_) => return Err(ClientError::Timeout("RPC response")),
                 };
 
             match read_result {
                 Ok(0) => {
-                    self.unusable = true;
                     return Err(if self.decoder.has_partial_frame() {
                         ClientError::TruncatedFrame
                     } else {
@@ -109,38 +102,28 @@ impl RpcConnection {
                 }
                 Ok(n) => {
                     if let Err(error) = self.decoder.push(&read_buf[..n]) {
-                        self.unusable = true;
                         return Err(ClientError::Frame(error));
                     }
                     loop {
                         let frame = match self.decoder.next_frame() {
                             Ok(Some(frame)) => frame,
                             Ok(None) => break,
-                            Err(error) => {
-                                self.unusable = true;
-                                return Err(ClientError::Frame(error));
-                            }
+                            Err(error) => return Err(ClientError::Frame(error)),
                         };
                         let response = match RpcResponse::parse(&frame) {
                             Ok(response) => response,
-                            Err(error) => {
-                                self.unusable = true;
-                                return Err(ClientError::Protocol(error));
-                            }
+                            Err(error) => return Err(ClientError::Protocol(error)),
                         };
                         if response.id.as_ref() == Some(&expected_id) {
                             if self.decoder.buffered_bytes() != 0 {
-                                self.unusable = true;
                                 return Err(ClientError::TrailingResponseData);
                             }
+                            guard.completed = true;
                             return decode_response(response);
                         }
                     }
                 }
-                Err(error) => {
-                    self.unusable = true;
-                    return Err(ClientError::Io(error));
-                }
+                Err(error) => return Err(ClientError::Io(error)),
             }
         }
     }
@@ -148,6 +131,19 @@ impl RpcConnection {
     pub async fn close(mut self) {
         self.unusable = true;
         let _ = self.writer.shutdown().await;
+    }
+}
+
+struct ExchangeGuard<'a> {
+    unusable: &'a mut bool,
+    completed: bool,
+}
+
+impl Drop for ExchangeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            *self.unusable = true;
+        }
     }
 }
 

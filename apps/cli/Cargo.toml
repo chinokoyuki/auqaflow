@@ -20,6 +20,7 @@ auqaflow-core = { workspace = true }
 auqaflow-daemon = { workspace = true }
 auqaflow-storage = { workspace = true }
 rusqlite = { workspace = true }
+windows-sys = { workspace = true }
 
 [[bin]]
 name = "auqaflow"

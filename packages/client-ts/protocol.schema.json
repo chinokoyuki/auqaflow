@@ -68,6 +68,14 @@
     },
     "EventInfo": {
       "properties": {
+        "byte_offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "created_at_ms": {
           "format": "int64",
           "type": "integer"
@@ -798,6 +806,12 @@
           "format": "int64",
           "type": "integer"
         },
+        "finish_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "finished_at_ms": {
           "format": "int64",
           "type": [
@@ -809,6 +823,20 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "message_status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "prompt": {
           "type": "string"
@@ -824,6 +852,16 @@
         },
         "run_id": {
           "type": "string"
+        },
+        "selection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunSelectionInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "session_id": {
           "type": "string"
@@ -843,6 +881,16 @@
             "string",
             "null"
           ]
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenUsageInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -853,6 +901,145 @@
         "state",
         "created_at_ms",
         "last_event_seq"
+      ],
+      "type": "object"
+    },
+    "RunOutputParams": {
+      "additionalProperties": false,
+      "properties": {
+        "after_byte": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RunOutputResult": {
+      "properties": {
+        "byte_offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "finish_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "has_more": {
+          "type": "boolean"
+        },
+        "last_event_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "message_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "message_status": {
+          "type": "string"
+        },
+        "next_byte": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "selection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunSelectionInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/RunStateWire"
+        },
+        "stop_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "total_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenUsageInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "message_id",
+        "state",
+        "message_status",
+        "text",
+        "byte_offset",
+        "next_byte",
+        "total_bytes",
+        "has_more",
+        "last_event_seq"
+      ],
+      "type": "object"
+    },
+    "RunSelectionInfo": {
+      "properties": {
+        "base_url": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "protocol": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile_id",
+        "protocol",
+        "model",
+        "base_url"
       ],
       "type": "object"
     },
@@ -916,6 +1103,69 @@
         "interrupted"
       ],
       "type": "string"
+    },
+    "RunStreamStartParams": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_base_url": {
+          "type": "string"
+        },
+        "expected_profile_revision": {
+          "type": "string"
+        },
+        "expected_store_identity": {
+          "type": "string"
+        },
+        "max_output_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "request_key": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "request_key",
+        "prompt",
+        "profile_id",
+        "expected_base_url",
+        "expected_profile_revision",
+        "expected_store_identity"
+      ],
+      "type": "object"
+    },
+    "RunStreamStartResult": {
+      "properties": {
+        "created": {
+          "type": "boolean"
+        },
+        "expected_profile_revision": {
+          "type": "string"
+        },
+        "run": {
+          "$ref": "#/$defs/RunInfo"
+        }
+      },
+      "required": [
+        "run",
+        "created",
+        "expected_profile_revision"
+      ],
+      "type": "object"
     },
     "RunSubscribeParams": {
       "properties": {
@@ -1141,6 +1391,25 @@
       ],
       "type": "object"
     },
+    "TokenUsageInfo": {
+      "properties": {
+        "input_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens"
+      ],
+      "type": "object"
+    },
     "WorkspaceInfo": {
       "properties": {
         "created_at_ms": {
@@ -1267,12 +1536,28 @@
         "$ref": "#/$defs/RunGetResult"
       }
     },
+    "run.output": {
+      "params": {
+        "$ref": "#/$defs/RunOutputParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RunOutputResult"
+      }
+    },
     "run.start": {
       "params": {
         "$ref": "#/$defs/RunStartParams"
       },
       "result": {
         "$ref": "#/$defs/RunStartResult"
+      }
+    },
+    "run.stream_start": {
+      "params": {
+        "$ref": "#/$defs/RunStreamStartParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RunStreamStartResult"
       }
     },
     "run.subscribe": {

@@ -2,7 +2,7 @@
 // Do not edit by hand.
 
 export const AUQAFLOW_PROTOCOL_MAJOR = 1;
-export const AUQAFLOW_PROTOCOL_MINOR = 2;
+export const AUQAFLOW_PROTOCOL_MINOR = 3;
 export const AUQAFLOW_MAX_FRAME_BYTES = 1048576;
 
 export interface CredentialClearParams {
@@ -27,6 +27,7 @@ export interface CredentialSetResult {
 }
 
 export interface EventInfo {
+  byte_offset?: number | null;
   created_at_ms: number;
   detail?: string | null;
   event_type: string;
@@ -213,16 +214,51 @@ export interface RunGetResult {
 
 export interface RunInfo {
   created_at_ms: number;
+  finish_reason?: string | null;
   finished_at_ms?: number | null;
   last_event_seq: number;
+  message_status?: string | null;
+  output_bytes?: number | null;
   prompt: string;
   request_key: string;
   result_text?: string | null;
   run_id: string;
+  selection?: RunSelectionInfo | null;
   session_id: string;
   started_at_ms?: number | null;
   state: RunStateWire;
   stop_reason?: string | null;
+  usage?: TokenUsageInfo | null;
+}
+
+export interface RunOutputParams {
+  after_byte?: number | null;
+  max_bytes?: number | null;
+  run_id: string;
+}
+
+export interface RunOutputResult {
+  byte_offset: number;
+  finish_reason?: string | null;
+  has_more: boolean;
+  last_event_seq: number;
+  message_id: number;
+  message_status: string;
+  next_byte: number;
+  run_id: string;
+  selection?: RunSelectionInfo | null;
+  state: RunStateWire;
+  stop_reason?: string | null;
+  text: string;
+  total_bytes: number;
+  usage?: TokenUsageInfo | null;
+}
+
+export interface RunSelectionInfo {
+  base_url: string;
+  model: string;
+  profile_id: string;
+  protocol: string;
 }
 
 export interface RunStartParams {
@@ -239,6 +275,23 @@ export interface RunStartResult {
 }
 
 export type RunStateWire = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+
+export interface RunStreamStartParams {
+  expected_base_url: string;
+  expected_profile_revision: string;
+  expected_store_identity: string;
+  max_output_tokens?: number | null;
+  profile_id: string;
+  prompt: string;
+  request_key: string;
+  session_id: string;
+}
+
+export interface RunStreamStartResult {
+  created: boolean;
+  expected_profile_revision: string;
+  run: RunInfo;
+}
 
 export interface RunSubscribeParams {
   after_seq: number;
@@ -293,6 +346,11 @@ export interface SessionListResult {
   sessions: Array<SessionInfo>;
 }
 
+export interface TokenUsageInfo {
+  input_tokens: number;
+  output_tokens: number;
+}
+
 export interface WorkspaceInfo {
   created_at_ms: number;
   display_name: string;
@@ -314,7 +372,9 @@ export interface AuqaflowMethods {
   "profile.update": { params: ProfileUpdateParams; result: ProfileUpdateResult };
   "run.cancel": { params: RunCancelParams; result: RunCancelResult };
   "run.get": { params: RunGetParams; result: RunGetResult };
+  "run.output": { params: RunOutputParams; result: RunOutputResult };
   "run.start": { params: RunStartParams; result: RunStartResult };
+  "run.stream_start": { params: RunStreamStartParams; result: RunStreamStartResult };
   "run.subscribe": { params: RunSubscribeParams; result: RunSubscribeResult };
   "session.create": { params: SessionCreateParams; result: SessionInfo };
   "session.get": { params: SessionGetParams; result: SessionGetResult };

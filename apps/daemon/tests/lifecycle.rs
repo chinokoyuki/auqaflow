@@ -97,6 +97,9 @@ async fn controlled_shutdown_and_idle_shutdown_work_without_long_sleeps() {
             accept_workers: 4,
             data_dir: Some(data_tmp.path().to_path_buf()),
             vault: None,
+
+            provider_registry: None,
+            shutdown_grace: Duration::from_secs(30),
         },
         async move {
             let _ = shutdown_rx.await;
@@ -164,6 +167,9 @@ async fn controlled_shutdown_and_idle_shutdown_work_without_long_sleeps() {
             accept_workers: 4,
             data_dir: Some(data_tmp.path().to_path_buf()),
             vault: None,
+
+            provider_registry: None,
+            shutdown_grace: Duration::from_secs(30),
         },
         std::future::pending::<()>(),
     )
@@ -193,6 +199,9 @@ async fn malformed_clients_and_stalled_frames_do_not_break_service() {
             accept_workers: 8,
             data_dir: Some(data_tmp.path().to_path_buf()),
             vault: None,
+
+            provider_registry: None,
+            shutdown_grace: Duration::from_secs(30),
         },
         async move {
             let _ = shutdown_rx.await;
@@ -336,6 +345,9 @@ async fn drip_fed_frame_hits_absolute_deadline_while_healthy_client_works() {
             accept_workers: 8,
             data_dir: Some(data_tmp.path().to_path_buf()),
             vault: None,
+
+            provider_registry: None,
+            shutdown_grace: Duration::from_secs(30),
         },
         async move {
             let _ = shutdown_rx.await;

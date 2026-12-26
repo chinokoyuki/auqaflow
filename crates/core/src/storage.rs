@@ -3,9 +3,10 @@ use std::future::Future;
 use std::path::PathBuf;
 
 use crate::{
-    CreateRunParams, EventPage, NewProfile, ProfileDuplicateMode, ProfileImportStorageResult,
-    ProfileUpdateStorageResult, ProfileUpdateValues, ProviderProfile, Run, RunId, Session,
-    SessionId, StartRunRecord, StoredMessage, VaultJournalEntry, Workspace, WorkspaceId,
+    CreateRunParams, CreateStreamRunParams, EventPage, NewProfile, ProfileDuplicateMode,
+    ProfileImportStorageResult, ProfileUpdateStorageResult, ProfileUpdateValues, ProviderProfile,
+    Run, RunId, Session, SessionId, StartRunRecord, StoredMessage, StreamBatchCommit,
+    StreamFinalizeRequest, StreamOutputPage, VaultJournalEntry, Workspace, WorkspaceId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +17,8 @@ pub enum StorageError {
     ProfileEndpointChanged,
     ProfileRevisionChanged,
     InvalidCursor { cursor: u64, tail: u64 },
+    InvalidByteOffset,
+    InvalidStreamSegment,
     StoreLocked,
     Busy,
     WriterUnavailable,
@@ -39,6 +42,12 @@ impl fmt::Display for StorageError {
             Self::InvalidCursor { cursor, tail } => write!(
                 f,
                 "event cursor {cursor} is ahead of current run tail {tail}"
+            ),
+            Self::InvalidByteOffset => {
+                f.write_str("byte cursor is not on a UTF-8 character boundary")
+            }
+            Self::InvalidStreamSegment => f.write_str(
+                "stream segment exceeds maximum durable event size; split into smaller batches",
             ),
             Self::StoreLocked => f.write_str("another live daemon already owns this store"),
             Self::Busy => f.write_str("storage is temporarily busy"),
@@ -85,6 +94,37 @@ pub trait RunStore: Send + Sync {
         &self,
         params: CreateRunParams,
     ) -> impl Future<Output = Result<StartRunRecord, StorageError>> + Send;
+
+    fn get_run_by_key(
+        &self,
+        session_id: SessionId,
+        request_key: &str,
+    ) -> impl Future<Output = Result<Option<Run>, StorageError>> + Send;
+
+    fn start_stream_run_record(
+        &self,
+        params: CreateStreamRunParams,
+    ) -> impl Future<Output = Result<StartRunRecord, StorageError>> + Send;
+
+    fn append_stream_batch(
+        &self,
+        run_id: RunId,
+        byte_offset: u64,
+        text: String,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<StreamBatchCommit, StorageError>> + Send;
+
+    fn finalize_stream_run(
+        &self,
+        request: StreamFinalizeRequest,
+    ) -> impl Future<Output = Result<Run, StorageError>> + Send;
+
+    fn get_stream_output_page(
+        &self,
+        run_id: RunId,
+        after_byte: u64,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<StreamOutputPage, StorageError>> + Send;
 
     fn begin_run(
         &self,

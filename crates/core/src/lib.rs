@@ -21,8 +21,10 @@ pub use provider::{
     StreamCompletion, StreamDelta, StreamDeltaSender, StreamEvent,
 };
 pub use session_run::{
-    CreateRunParams, DomainError, DurableEvent, EventPage, MAX_ID_BYTES, MAX_PROMPT_BYTES,
-    MAX_REQUEST_KEY_BYTES, MAX_TITLE_BYTES, Run, RunEventKind, RunId, RunState, Session, SessionId,
-    StartRunRecord, StoredMessage, Workspace, WorkspaceId,
+    CreateRunParams, CreateStreamRunParams, DomainError, DurableEvent, EventPage, MAX_ID_BYTES,
+    MAX_PROMPT_BYTES, MAX_REQUEST_KEY_BYTES, MAX_STREAM_SEGMENT_BYTES, MAX_TITLE_BYTES, Run,
+    RunEventKind, RunId, RunSelection, RunState, SNAPSHOT_INLINE_TEXT_MAX_BYTES, Session,
+    SessionId, StartRunRecord, StoredMessage, StreamBatchCommit, StreamFinalizeRequest,
+    StreamMessageStatus, StreamOutputPage, Workspace, WorkspaceId,
 };
 pub use storage::{RunStore, StorageError};

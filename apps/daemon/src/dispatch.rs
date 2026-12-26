@@ -1,25 +1,28 @@
 use auqaflow_application::{
-    ProfileService, ProfileUpdatePatch, ProfileView, RunService, ServiceError, StartRunInput,
+    ProfileService, ProfileUpdatePatch, ProfileView, RunService, ServiceError,
+    StartProfileStreamInput, StartRunInput,
 };
 use auqaflow_core::{
     ModelCapabilityOverrides, ProfileDuplicateMode, ProtocolFamily, Run, RunId, Session, SessionId,
     StoredMessage, Workspace, WorkspaceId,
 };
 use auqaflow_protocol::{
-    CAP_CREDENTIAL, CAP_PROFILE, CONFLICT, CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD,
-    CredentialClearParams, CredentialClearResult, CredentialSetParams, CredentialSetResult,
-    INTERNAL_ERROR, INVALID_CURSOR, INVALID_PARAMS, METHOD_NOT_FOUND, MessageInfo,
-    ModelCapabilitiesInfo, ModelCapabilitiesPatch, NOT_FOUND, NOT_INITIALIZED,
+    CAP_CREDENTIAL, CAP_PROFILE, CAP_RUN_STREAM, CONFLICT, CREDENTIAL_CLEAR_METHOD,
+    CREDENTIAL_SET_METHOD, CredentialClearParams, CredentialClearResult, CredentialSetParams,
+    CredentialSetResult, INTERNAL_ERROR, INVALID_CURSOR, INVALID_PARAMS, METHOD_NOT_FOUND,
+    MessageInfo, ModelCapabilitiesInfo, ModelCapabilitiesPatch, NOT_FOUND, NOT_INITIALIZED,
     PROFILE_DELETE_METHOD, PROFILE_IMPORT_METHOD, PROFILE_LIST_METHOD, PROFILE_UPDATE_METHOD,
     ProfileDeleteParams, ProfileDeleteResult, ProfileImportParams, ProfileImportResult,
     ProfileInfo, ProfileListParams, ProfileListResult, ProfileUpdateParams, ProfileUpdateResult,
-    ProtocolSession, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_START_METHOD, RUN_SUBSCRIBE_METHOD,
-    RpcErrorObject, RpcRequest, RpcResponse, RunCancelParams, RunCancelResult, RunGetParams,
-    RunGetResult, RunInfo, RunStartParams, RunStartResult, RunStateWire, RunSubscribeParams,
-    RunSubscribeResult, SESSION_CREATE_METHOD, SESSION_GET_METHOD, SESSION_LIST_METHOD,
-    STORE_IDENTITY_MISMATCH, SessionCreateParams, SessionGetParams, SessionGetResult, SessionInfo,
-    SessionListParams, SessionListResult, WORKSPACE_OPEN_METHOD, WorkspaceInfo,
-    WorkspaceOpenParams, params_value,
+    ProtocolSession, RUN_CANCEL_METHOD, RUN_GET_METHOD, RUN_OUTPUT_METHOD, RUN_START_METHOD,
+    RUN_STREAM_START_METHOD, RUN_SUBSCRIBE_METHOD, RpcErrorObject, RpcRequest, RpcResponse,
+    RunCancelParams, RunCancelResult, RunGetParams, RunGetResult, RunInfo, RunOutputParams,
+    RunOutputResult, RunSelectionInfo, RunStartParams, RunStartResult, RunStateWire,
+    RunStreamStartParams, RunStreamStartResult, RunSubscribeParams, RunSubscribeResult,
+    SESSION_CREATE_METHOD, SESSION_GET_METHOD, SESSION_LIST_METHOD, STORE_IDENTITY_MISMATCH,
+    SessionCreateParams, SessionGetParams, SessionGetResult, SessionInfo, SessionListParams,
+    SessionListResult, TokenUsageInfo, WORKSPACE_OPEN_METHOD, WorkspaceInfo, WorkspaceOpenParams,
+    params_value,
 };
 use auqaflow_storage::SqliteStore;
 use serde::de::DeserializeOwned;
@@ -93,6 +96,30 @@ pub async fn dispatch_service_request(
             ),
         );
     }
+    let is_stream_method = matches!(
+        request.method.as_str(),
+        RUN_STREAM_START_METHOD | RUN_OUTPUT_METHOD
+    );
+    if is_stream_method && !session.supports_v13_methods() {
+        return RpcResponse::failure(
+            id,
+            RpcErrorObject::new(
+                METHOD_NOT_FOUND,
+                "method requires negotiated protocol 1.3",
+                None,
+            ),
+        );
+    }
+    if is_stream_method && !session.supports_capability(CAP_RUN_STREAM) {
+        return RpcResponse::failure(
+            id,
+            RpcErrorObject::new(
+                METHOD_NOT_FOUND,
+                "run_stream capability was not negotiated on this connection",
+                None,
+            ),
+        );
+    }
 
     let result: Result<Value, ServiceError> = match request.method.as_str() {
         WORKSPACE_OPEN_METHOD => {
@@ -161,6 +188,58 @@ pub async fn dispatch_service_request(
                     has_more_messages,
                     runs_next_offset: runs_next,
                     messages_next_offset: messages_next,
+                })
+            })
+            .await
+        }
+        RUN_STREAM_START_METHOD => {
+            run_typed::<RunStreamStartParams, _, _>(request, |p| async move {
+                check_store_identity(&p.expected_store_identity, server_store_identity)?;
+                let session_id = parse_session_id(&p.session_id)?;
+                let expected_profile_revision = p.expected_profile_revision.clone();
+                let (run, created) = service
+                    .start_profile_stream(StartProfileStreamInput {
+                        session_id,
+                        request_key: p.request_key,
+                        prompt: p.prompt,
+                        profile_id: p.profile_id,
+                        expected_base_url: p.expected_base_url,
+                        expected_profile_revision: p.expected_profile_revision,
+                        expected_store_identity: p.expected_store_identity,
+                        max_output_tokens: p.max_output_tokens,
+                    })
+                    .await?;
+                to_json_value(RunStreamStartResult {
+                    run: run_info(&run),
+                    created,
+                    expected_profile_revision,
+                })
+            })
+            .await
+        }
+        RUN_OUTPUT_METHOD => {
+            run_typed::<RunOutputParams, _, _>(request, |p| async move {
+                let run_id = parse_run_id(&p.run_id)?;
+                let page = service
+                    .get_stream_output_page(run_id, p.after_byte, p.max_bytes)
+                    .await?;
+                let selection = page.run.selection_info();
+                let usage = token_usage_info(&page.run);
+                to_json_value(RunOutputResult {
+                    run_id: page.run.id.as_str().to_owned(),
+                    message_id: page.message_id,
+                    state: state_wire(page.run.state),
+                    message_status: page.message_status.as_str().to_owned(),
+                    finish_reason: page.run.finish_reason,
+                    stop_reason: page.run.stop_reason,
+                    usage,
+                    selection,
+                    text: page.text,
+                    byte_offset: page.byte_offset,
+                    next_byte: page.next_byte,
+                    total_bytes: page.total_bytes,
+                    has_more: page.has_more,
+                    last_event_seq: page.run.last_event_seq,
                 })
             })
             .await
@@ -501,6 +580,28 @@ fn session_info(session: &Session) -> SessionInfo {
     }
 }
 
+trait RunWireExt {
+    fn selection_info(&self) -> Option<RunSelectionInfo>;
+}
+
+impl RunWireExt for Run {
+    fn selection_info(&self) -> Option<RunSelectionInfo> {
+        self.selection.as_ref().map(|s| RunSelectionInfo {
+            profile_id: s.profile_id.clone(),
+            protocol: s.protocol.clone(),
+            model: s.model.clone(),
+            base_url: s.base_url.clone(),
+        })
+    }
+}
+
+fn token_usage_info(run: &Run) -> Option<TokenUsageInfo> {
+    Some(TokenUsageInfo {
+        input_tokens: run.input_tokens?,
+        output_tokens: run.output_tokens?,
+    })
+}
+
 fn run_info(run: &Run) -> RunInfo {
     RunInfo {
         run_id: run.id.as_str().to_owned(),
@@ -514,6 +615,28 @@ fn run_info(run: &Run) -> RunInfo {
         started_at_ms: run.started_at_ms,
         finished_at_ms: run.finished_at_ms,
         last_event_seq: run.last_event_seq,
+        selection: run.selection_info(),
+        finish_reason: run.finish_reason.clone(),
+        usage: token_usage_info(run),
+        output_bytes: if run.selection.is_some() {
+            Some(run.output_bytes)
+        } else {
+            None
+        },
+        message_status: if run.selection.is_some() {
+            let status = if !run.state.is_terminal() {
+                "in_progress"
+            } else if run.state == auqaflow_core::RunState::Succeeded
+                && run.finish_reason.as_deref() == Some("stop")
+            {
+                "complete"
+            } else {
+                "partial"
+            };
+            Some(status.to_owned())
+        } else {
+            None
+        },
     }
 }
 
@@ -565,5 +688,6 @@ fn event_info(event: &auqaflow_core::DurableEvent) -> auqaflow_protocol::EventIn
         message_role: event.message_role.map(|role| role.as_str().to_owned()),
         message_content: event.message_content.clone(),
         detail: event.detail.clone(),
+        byte_offset: event.byte_offset,
     }
 }

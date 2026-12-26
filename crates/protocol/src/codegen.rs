@@ -10,16 +10,18 @@ use crate::profiles::{
     ProfileListParams, ProfileListResult, ProfileUpdateParams, ProfileUpdateResult,
 };
 use crate::runs::{
-    RunCancelParams, RunCancelResult, RunGetParams, RunGetResult, RunStartParams, RunStartResult,
-    RunSubscribeParams, RunSubscribeResult, SessionCreateParams, SessionGetParams,
-    SessionGetResult, SessionListParams, SessionListResult, WorkspaceOpenParams,
+    RunCancelParams, RunCancelResult, RunGetParams, RunGetResult, RunOutputParams, RunOutputResult,
+    RunStartParams, RunStartResult, RunStreamStartParams, RunStreamStartResult, RunSubscribeParams,
+    RunSubscribeResult, SessionCreateParams, SessionGetParams, SessionGetResult, SessionListParams,
+    SessionListResult, WorkspaceOpenParams,
 };
 use crate::types::{
     CREDENTIAL_CLEAR_METHOD, CREDENTIAL_SET_METHOD, HealthParams, HealthResult, InitializeParams,
     InitializeResult, MAX_FRAME_BYTES, PROFILE_DELETE_METHOD, PROFILE_IMPORT_METHOD,
     PROFILE_LIST_METHOD, PROFILE_UPDATE_METHOD, PROTOCOL_MAJOR, PROTOCOL_MINOR, RUN_CANCEL_METHOD,
-    RUN_GET_METHOD, RUN_START_METHOD, RUN_SUBSCRIBE_METHOD, SESSION_CREATE_METHOD,
-    SESSION_GET_METHOD, SESSION_LIST_METHOD, WORKSPACE_OPEN_METHOD,
+    RUN_GET_METHOD, RUN_OUTPUT_METHOD, RUN_START_METHOD, RUN_STREAM_START_METHOD,
+    RUN_SUBSCRIBE_METHOD, SESSION_CREATE_METHOD, SESSION_GET_METHOD, SESSION_LIST_METHOD,
+    WORKSPACE_OPEN_METHOD,
 };
 
 pub struct GeneratedArtifacts {
@@ -77,6 +79,14 @@ pub fn generate_artifacts() -> GeneratedArtifacts {
     let credential_clear_r = schema_value(&mut generator, |g| {
         g.subschema_for::<CredentialClearResult>()
     });
+    let run_stream_start_p = schema_value(&mut generator, |g| {
+        g.subschema_for::<RunStreamStartParams>()
+    });
+    let run_stream_start_r = schema_value(&mut generator, |g| {
+        g.subschema_for::<RunStreamStartResult>()
+    });
+    let run_output_p = schema_value(&mut generator, |g| g.subschema_for::<RunOutputParams>());
+    let run_output_r = schema_value(&mut generator, |g| g.subschema_for::<RunOutputResult>());
     let workspace_info = schema_value(&mut generator, |g| {
         g.subschema_for::<crate::runs::WorkspaceInfo>()
     });
@@ -167,6 +177,14 @@ pub fn generate_artifacts() -> GeneratedArtifacts {
     methods.insert(
         CREDENTIAL_CLEAR_METHOD.to_owned(),
         json!({ "params": credential_clear_p, "result": credential_clear_r }),
+    );
+    methods.insert(
+        RUN_STREAM_START_METHOD.to_owned(),
+        json!({ "params": run_stream_start_p, "result": run_stream_start_r }),
+    );
+    methods.insert(
+        RUN_OUTPUT_METHOD.to_owned(),
+        json!({ "params": run_output_p, "result": run_output_r }),
     );
     root.insert("methods".to_owned(), Value::Object(methods));
     root.insert(
