@@ -1763,3 +1763,346 @@ async fn review3_intermediate_tool_events_fail_without_terminal_items_over_http(
         }
     }
 }
+
+fn deepseek_sse(value: serde_json::Value) -> String {
+    let event_type = value["type"].as_str().expect("type string");
+    format!("event: {event_type}\ndata: {value}\r\n\r\n")
+}
+
+fn deepseek_reasoning_item(id: &str, text: &str) -> serde_json::Value {
+    json!({
+        "id": id,
+        "type": "reasoning",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": text}],
+        "encrypted_content": "synthetic-opaque-blob",
+    })
+}
+
+fn deepseek_reasoning_lifecycle_body(reasoning: &str, answer: &str) -> String {
+    let split = reasoning.len() / 3;
+    let mut split_end = split;
+    while !reasoning.is_char_boundary(split_end) {
+        split_end += 1;
+    }
+    let mut body = String::new();
+    let mut events = vec![
+        json!({"type": "response.created", "response": {"id": "resp_synthetic", "status": "in_progress", "output": [], "usage": null}}),
+        json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "rs_ds1", "type": "reasoning", "summary": [], "content": []}}),
+        json!({"type": "response.content_part.added", "item_id": "rs_ds1", "output_index": 0, "content_index": 0, "part": {"type": "reasoning_text", "text": ""}}),
+        json!({"type": "response.reasoning_text.delta", "item_id": "rs_ds1", "output_index": 0, "content_index": 0, "delta": &reasoning[..split_end]}),
+        json!({"type": "response.reasoning_text.delta", "item_id": "rs_ds1", "output_index": 0, "content_index": 0, "delta": &reasoning[split_end..]}),
+        json!({"type": "response.reasoning_text.done", "item_id": "rs_ds1", "output_index": 0, "content_index": 0, "text": reasoning}),
+        json!({"type": "response.content_part.done", "item_id": "rs_ds1", "output_index": 0, "content_index": 0, "part": {"type": "reasoning_text", "text": reasoning}}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": deepseek_reasoning_item("rs_ds1", reasoning)}),
+        json!({"type": "response.output_item.added", "output_index": 1, "item": {"id": "msg_ds1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}}),
+        json!({"type": "response.content_part.added", "item_id": "msg_ds1", "output_index": 1, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}),
+    ];
+    for part in answer.as_bytes().chunks(2) {
+        events.push(json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_ds1", "output_index": 1, "content_index": 0,
+            "delta": std::str::from_utf8(part).unwrap(),
+            "logprobs": [],
+        }));
+    }
+    events.extend([
+        json!({"type": "response.output_text.done", "item_id": "msg_ds1", "output_index": 1, "content_index": 0, "text": answer, "logprobs": []}),
+        json!({"type": "response.content_part.done", "item_id": "msg_ds1", "output_index": 1, "content_index": 0, "part": {"type": "output_text", "text": answer, "annotations": []}}),
+        json!({"type": "response.output_item.done", "output_index": 1, "item": message_output("msg_ds1", answer)}),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_synthetic", "object": "response", "status": "completed", "store": false,
+                "output": [deepseek_reasoning_item("rs_ds1", reasoning), message_output("msg_ds1", answer)],
+                "usage": {
+                    "input_tokens": 18, "output_tokens": 42, "total_tokens": 60,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens_details": {"reasoning_tokens": 37}
+                }
+            }
+        }),
+    ]);
+    for (sequence_number, mut event) in events.into_iter().enumerate() {
+        event["sequence_number"] = json!(sequence_number);
+        body.push_str(&deepseek_sse(event));
+    }
+    body
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deepseek_reasoning_lifecycle_over_http_emits_only_answer_and_usage_without_done_marker() {
+    let body = deepseek_reasoning_lifecycle_body("用户要 OK，直接照做🌊", "OK");
+    let server = FixtureServer::start(move |_i, mut conn, _req| {
+        let body = body.clone();
+        async move {
+            if conn.start_chunked_sse().await {
+                for piece in body.as_bytes().chunks(5) {
+                    if !conn.send_chunk(piece).await {
+                        return;
+                    }
+                }
+                let _ = conn.finish_chunks().await;
+            }
+        }
+    })
+    .await;
+    let provider = ProviderRegistry::builtin()
+        .build_for_binding(&binding_for(
+            ProtocolFamily::OpenAiResponses,
+            &server.base_url(),
+            "deepseek-flash",
+            10_000,
+            Some(CANARY),
+        ))
+        .unwrap();
+    let mut request = simple_request("Reply with exactly the two letters OK.");
+    request.model = "deepseek-flash".to_owned();
+    request.max_output_tokens = Some(256);
+    let mut stream = provider.stream(request);
+    let mut text = String::new();
+    let mut delta_events = 0usize;
+    let mut completions = Vec::new();
+    while let Some(item) = next_event(&mut stream).await {
+        assert_no_canary(&format!("{item:?}"));
+        match item.unwrap() {
+            StreamEvent::TextDelta(part) => {
+                delta_events += 1;
+                text.push_str(&part);
+            }
+            StreamEvent::Finished(completion) => completions.push(completion),
+        }
+    }
+    assert_eq!(text, "OK");
+    assert!(delta_events >= 1);
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].finish_reason, FinishReason::Stop);
+    assert_eq!(
+        completions[0].usage,
+        Some(auqaflow_core::TokenUsage {
+            input_tokens: 18,
+            output_tokens: 42
+        })
+    );
+    assert!(next_event(&mut stream).await.is_none());
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, "/responses");
+    let sent = requests[0].json_body();
+    assert_eq!(sent["model"], json!("deepseek-flash"));
+    assert_eq!(sent["stream"], json!(true));
+    assert_eq!(sent["store"], json!(false));
+    assert_eq!(sent["max_output_tokens"], json!(256));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deepseek_reasoning_incomplete_and_failed_terminals_preserve_partial_and_hide_cot() {
+    let reasoning = "thinking that used most of the budget";
+    let mut incomplete_events = vec![
+        json!({"type": "response.reasoning_text.delta", "item_id": "rs_ds2", "output_index": 0, "content_index": 0, "delta": reasoning}),
+        json!({"type": "response.content_part.done", "item_id": "rs_ds2", "output_index": 0, "content_index": 0, "part": {"type": "reasoning_text", "text": reasoning}}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": deepseek_reasoning_item("rs_ds2", reasoning)}),
+    ];
+    incomplete_events.push(json!({
+        "type": "response.incomplete",
+        "response": {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [deepseek_reasoning_item("rs_ds2", reasoning)],
+            "usage": {"input_tokens": 9, "output_tokens": 16}
+        }
+    }));
+    let mut body = String::new();
+    for event in incomplete_events {
+        body.push_str(&deepseek_sse(event));
+    }
+    let (text, events) = run_raw_stream(body).await;
+    assert!(text.is_empty(), "CoT must never become visible text");
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        Ok(StreamEvent::Finished(completion)) => {
+            assert_eq!(completion.finish_reason, FinishReason::MaxTokens);
+            assert_eq!(
+                completion.usage,
+                Some(auqaflow_core::TokenUsage {
+                    input_tokens: 9,
+                    output_tokens: 16
+                })
+            );
+        }
+        other => panic!("expected single MaxTokens completion, got {other:?}"),
+    }
+
+    let failed_body = format!(
+        "{}{}",
+        deepseek_sse(
+            json!({"type": "response.reasoning_text.delta", "item_id": "rs_f", "output_index": 0, "content_index": 0, "delta": "private cot"})
+        ),
+        deepseek_sse(json!({
+            "type": "response.failed",
+            "response": {
+                "status": "failed",
+                "error": {"code": "server_error", "message": "synthetic vendor failure detail"},
+                "output": [],
+                "usage": null
+            }
+        })),
+    );
+    let (text, events) = run_raw_stream(failed_body).await;
+    assert!(text.is_empty());
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        Err(ProviderError::Unavailable(message)) if message == "response failed"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deepseek_malformed_reasoning_lifecycle_and_terminal_fixtures_fail_over_http() {
+    let prefix = format!(
+        "{}{}{}",
+        deepseek_sse(
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "rs_bad", "type": "reasoning", "summary": [], "content": []}})
+        ),
+        deepseek_sse(
+            json!({"type": "response.content_part.added", "item_id": "rs_bad", "output_index": 0, "content_index": 0, "part": {"type": "reasoning_text", "text": ""}})
+        ),
+        deepseek_sse(
+            json!({"type": "response.reasoning_text.delta", "item_id": "rs_bad", "output_index": 0, "content_index": 0, "delta": "thought"})
+        ),
+    );
+    let long_id = "r".repeat(300);
+
+    let cases = vec![
+        (
+            "added-missing-content-index",
+            deepseek_sse(
+                json!({"type": "response.content_part.added", "item_id": "rs_x", "output_index": 0, "part": {"type": "reasoning_text", "text": ""}}),
+            ),
+            ProviderError::InvalidResponse("event is missing content_index"),
+        ),
+        (
+            "added-missing-part-type",
+            deepseek_sse(
+                json!({"type": "response.content_part.added", "item_id": "rs_x", "output_index": 0, "content_index": 0, "part": {"text": ""}}),
+            ),
+            ProviderError::InvalidResponse("content_part.added part is missing type"),
+        ),
+        (
+            "delta-non-string",
+            deepseek_sse(
+                json!({"type": "response.reasoning_text.delta", "item_id": "rs_bad", "output_index": 0, "content_index": 0, "delta": 7}),
+            ),
+            ProviderError::InvalidResponse("malformed reasoning_text.delta"),
+        ),
+        (
+            "reasoning-done-disagrees",
+            format!(
+                "{prefix}{}",
+                deepseek_sse(
+                    json!({"type": "response.reasoning_text.done", "item_id": "rs_bad", "output_index": 0, "content_index": 0, "text": "other"})
+                )
+            ),
+            ProviderError::InvalidResponse("reasoning_text.done disagrees with streamed deltas"),
+        ),
+        (
+            "content-part-done-disagrees",
+            format!(
+                "{prefix}{}",
+                deepseek_sse(
+                    json!({"type": "response.content_part.done", "item_id": "rs_bad", "output_index": 0, "content_index": 0, "part": {"type": "reasoning_text", "text": "other"}})
+                )
+            ),
+            ProviderError::InvalidResponse(
+                "content_part.done disagrees with streamed reasoning text",
+            ),
+        ),
+        (
+            "item-done-content-disagrees",
+            format!(
+                "{prefix}{}",
+                deepseek_sse(
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": deepseek_reasoning_item("rs_bad", "other")})
+                )
+            ),
+            ProviderError::InvalidResponse(
+                "finalized reasoning text disagrees with streamed deltas",
+            ),
+        ),
+        (
+            "terminal-content-disagrees",
+            format!(
+                "{prefix}{}",
+                deepseek_sse(completed_output(
+                    vec![deepseek_reasoning_item("rs_bad", "other")],
+                    2,
+                    3
+                ))
+            ),
+            ProviderError::InvalidResponse(
+                "finalized reasoning text disagrees with streamed deltas",
+            ),
+        ),
+        (
+            "terminal-omits-streamed-part",
+            format!(
+                "{prefix}{}",
+                deepseek_sse(completed_output(
+                    vec![json!({"type": "reasoning", "id": "rs_bad", "summary": []})],
+                    2,
+                    3
+                ))
+            ),
+            ProviderError::InvalidResponse(
+                "streamed reasoning part is missing from finalized output item",
+            ),
+        ),
+        (
+            "terminal-output-text-in-reasoning",
+            deepseek_sse(completed_output(
+                vec![
+                    json!({"type": "reasoning", "id": "rs_bad", "summary": [], "content": [{"type": "output_text", "text": ""}]}),
+                ],
+                1,
+                0,
+            )),
+            ProviderError::InvalidResponse("unexpected part type in reasoning item content"),
+        ),
+        (
+            "terminal-non-string-text",
+            deepseek_sse(completed_output(
+                vec![
+                    json!({"type": "reasoning", "id": "rs_bad", "summary": [], "content": [{"type": "reasoning_text", "text": 1}]}),
+                ],
+                1,
+                0,
+            )),
+            ProviderError::InvalidResponse("malformed reasoning_text part"),
+        ),
+        (
+            "terminal-content-not-array",
+            deepseek_sse(completed_output(
+                vec![
+                    json!({"type": "reasoning", "id": "rs_bad", "summary": [], "content": "plain"}),
+                ],
+                1,
+                0,
+            )),
+            ProviderError::InvalidResponse("reasoning content must be an array"),
+        ),
+        (
+            "oversized-reasoning-item-id",
+            deepseek_sse(
+                json!({"type": "response.reasoning_text.delta", "item_id": long_id, "output_index": 0, "content_index": 0, "delta": "x"}),
+            ),
+            ProviderError::InvalidResponse("item_id exceeds identifier length limit"),
+        ),
+    ];
+
+    for (name, tail, expected) in cases {
+        let (text, events) = run_raw_stream(tail).await;
+        assert!(text.is_empty(), "{name} leaked visible text: {text:?}");
+        assert_single_error_terminal(&events, &expected);
+    }
+}

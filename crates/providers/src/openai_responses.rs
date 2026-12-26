@@ -384,11 +384,22 @@ struct PartKey {
     item_id: String,
 }
 
-#[derive(Default)]
 struct PartState {
+    kind: ItemKind,
     streamed: String,
-    output_text_done_seen: bool,
+    text_done_seen: bool,
     content_part_done_seen: bool,
+}
+
+impl PartState {
+    fn new(kind: ItemKind) -> Self {
+        Self {
+            kind,
+            streamed: String::new(),
+            text_done_seen: false,
+            content_part_done_seen: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,6 +420,7 @@ struct SseDecoder {
     has_data: bool,
     record_bytes: usize,
     text_bytes: usize,
+    reasoning_bytes: usize,
     events: usize,
     usage_enabled: bool,
     parts: BTreeMap<PartKey, PartState>,
@@ -427,6 +439,7 @@ impl SseDecoder {
             has_data: false,
             record_bytes: 0,
             text_bytes: 0,
+            reasoning_bytes: 0,
             events: 0,
             usage_enabled,
             parts: BTreeMap::new(),
@@ -545,6 +558,8 @@ impl SseDecoder {
                 }
                 "response.output_text.delta"
                 | "response.output_text.done"
+                | "response.reasoning_text.delta"
+                | "response.reasoning_text.done"
                 | "response.content_part.added"
                 | "response.content_part.done"
                 | "response.output_item.added"
@@ -576,7 +591,7 @@ impl SseDecoder {
                 if self
                     .parts
                     .get(&key)
-                    .is_some_and(|part| part.output_text_done_seen || part.content_part_done_seen)
+                    .is_some_and(|part| part.text_done_seen || part.content_part_done_seen)
                 {
                     return Err(invalid_response(
                         "text delta arrived after part finalization",
@@ -591,11 +606,13 @@ impl SseDecoder {
                         "interleaved or out-of-order text parts exceed append-only text contract",
                     ));
                 }
-                self.text_bytes = self.text_bytes.saturating_add(delta.len());
-                if self.text_bytes > MAX_STREAM_OUTPUT_BYTES {
+                if self.text_bytes.saturating_add(delta.len()) > MAX_STREAM_OUTPUT_BYTES {
                     return Err(invalid_response("stream text output exceeds byte limit"));
                 }
-                self.part_state_mut(key.clone())?.streamed.push_str(delta);
+                self.part_state_mut(key.clone(), ItemKind::Message)?
+                    .streamed
+                    .push_str(delta);
+                self.text_bytes += delta.len();
                 self.last_streamed_part = Some(key);
                 tx.send(StreamDelta::TextDelta(delta.to_owned()))
                     .await
@@ -607,8 +624,8 @@ impl SseDecoder {
                     .and_then(Value::as_str)
                     .ok_or_else(|| invalid_response("malformed output_text.done"))?;
                 let key = part_key_from_event(value)?;
-                let part = self.part_state_mut(key)?;
-                if part.output_text_done_seen {
+                let part = self.part_state_mut(key, ItemKind::Message)?;
+                if part.text_done_seen {
                     return Err(invalid_response("duplicate output_text.done"));
                 }
                 if part.streamed != text {
@@ -616,7 +633,47 @@ impl SseDecoder {
                         "output_text.done disagrees with streamed deltas",
                     ));
                 }
-                part.output_text_done_seen = true;
+                part.text_done_seen = true;
+            }
+            "response.reasoning_text.delta" => {
+                let delta = value
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_response("malformed reasoning_text.delta"))?;
+                let key = part_key_from_event(value)?;
+                if self
+                    .parts
+                    .get(&key)
+                    .is_some_and(|part| part.text_done_seen || part.content_part_done_seen)
+                {
+                    return Err(invalid_response(
+                        "reasoning delta arrived after part finalization",
+                    ));
+                }
+                if self.reasoning_bytes.saturating_add(delta.len()) > MAX_STREAM_OUTPUT_BYTES {
+                    return Err(invalid_response("stream reasoning text exceeds byte limit"));
+                }
+                self.part_state_mut(key, ItemKind::Reasoning)?
+                    .streamed
+                    .push_str(delta);
+                self.reasoning_bytes += delta.len();
+            }
+            "response.reasoning_text.done" => {
+                let text = value
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_response("malformed reasoning_text.done"))?;
+                let key = part_key_from_event(value)?;
+                let part = self.part_state_mut(key, ItemKind::Reasoning)?;
+                if part.text_done_seen {
+                    return Err(invalid_response("duplicate reasoning_text.done"));
+                }
+                if part.streamed != text {
+                    return Err(invalid_response(
+                        "reasoning_text.done disagrees with streamed deltas",
+                    ));
+                }
+                part.text_done_seen = true;
             }
             "response.content_part.done" => {
                 let part = value
@@ -630,13 +687,30 @@ impl SseDecoder {
                             .and_then(Value::as_str)
                             .ok_or_else(|| invalid_response("malformed output_text part"))?;
                         let key = part_key_from_event(value)?;
-                        let state = self.part_state_mut(key)?;
+                        let state = self.part_state_mut(key, ItemKind::Message)?;
                         if state.content_part_done_seen {
                             return Err(invalid_response("duplicate content_part.done"));
                         }
                         if state.streamed != text {
                             return Err(invalid_response(
                                 "content_part.done disagrees with streamed deltas",
+                            ));
+                        }
+                        state.content_part_done_seen = true;
+                    }
+                    Some("reasoning_text") => {
+                        let text = part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| invalid_response("malformed reasoning_text part"))?;
+                        let key = part_key_from_event(value)?;
+                        let state = self.part_state_mut(key, ItemKind::Reasoning)?;
+                        if state.content_part_done_seen {
+                            return Err(invalid_response("duplicate content_part.done"));
+                        }
+                        if state.streamed != text {
+                            return Err(invalid_response(
+                                "content_part.done disagrees with streamed reasoning text",
                             ));
                         }
                         state.content_part_done_seen = true;
@@ -665,7 +739,14 @@ impl SseDecoder {
                     .and_then(Value::as_object)
                     .ok_or_else(|| invalid_response("content_part.added is missing part"))?;
                 match part.get("type").and_then(Value::as_str) {
-                    Some("output_text") => {}
+                    Some("output_text") => {
+                        let key = part_key_from_event(value)?;
+                        self.part_state_mut(key, ItemKind::Message)?;
+                    }
+                    Some("reasoning_text") => {
+                        let key = part_key_from_event(value)?;
+                        self.part_state_mut(key, ItemKind::Reasoning)?;
+                    }
                     Some("refusal") => {
                         return Err(ProviderError::UnsupportedCapability("refusal output"));
                     }
@@ -804,9 +885,13 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn part_state_mut(&mut self, key: PartKey) -> Result<&mut PartState, ProviderError> {
+    fn part_state_mut(
+        &mut self,
+        key: PartKey,
+        kind: ItemKind,
+    ) -> Result<&mut PartState, ProviderError> {
         validate_item_id(&key.item_id)?;
-        let record = self.register_item(key.output_index, Some(&key.item_id), ItemKind::Message)?;
+        let record = self.register_item(key.output_index, Some(&key.item_id), kind)?;
         if record.done {
             return Err(invalid_response(
                 "part update arrived after output_item.done",
@@ -838,12 +923,18 @@ impl SseDecoder {
             self.part_metadata_bytes += key.item_id.len();
             self.output_part_counts
                 .insert(key.output_index, count_for_item + 1);
-            self.parts.insert(key.clone(), PartState::default());
+            self.parts.insert(key.clone(), PartState::new(kind));
         }
-        Ok(self
+        let part = self
             .parts
             .get_mut(&key)
-            .expect("part was inserted before lookup"))
+            .expect("part was inserted before lookup");
+        if part.kind != kind {
+            return Err(invalid_response(
+                "content part type conflicts with tracked part",
+            ));
+        }
+        Ok(part)
     }
 
     fn register_item(
@@ -908,13 +999,83 @@ impl SseDecoder {
 
     fn check_text_against_stream(&self, key: &PartKey, text: &str) -> Result<(), ProviderError> {
         match self.parts.get(key) {
-            Some(part) if part.streamed == text => Ok(()),
+            Some(part) if part.kind == ItemKind::Message && part.streamed == text => Ok(()),
             Some(_) => Err(invalid_response(
                 "finalized text disagrees with streamed deltas",
             )),
             None if text.is_empty() => Ok(()),
             None => Err(invalid_response("non-empty output text was not streamed")),
         }
+    }
+
+    fn check_reasoning_against_stream(
+        &self,
+        key: &PartKey,
+        text: &str,
+    ) -> Result<(), ProviderError> {
+        match self.parts.get(key) {
+            Some(part) if part.kind == ItemKind::Reasoning && part.streamed == text => Ok(()),
+            Some(_) => Err(invalid_response(
+                "finalized reasoning text disagrees with streamed deltas",
+            )),
+            None if text.is_empty() => Ok(()),
+            None => Err(invalid_response(
+                "non-empty reasoning text was not streamed",
+            )),
+        }
+    }
+
+    fn reconcile_reasoning_item(
+        &self,
+        output_index: u64,
+        item: &Map<String, Value>,
+    ) -> Result<usize, ProviderError> {
+        let parts: &[Value] = match item.get("content") {
+            None | Some(Value::Null) => &[],
+            Some(Value::Array(parts)) => {
+                if parts.len() > MAX_CONTENT_PARTS_PER_ITEM {
+                    return Err(invalid_response("too many content parts in reasoning item"));
+                }
+                parts.as_slice()
+            }
+            Some(_) => return Err(invalid_response("reasoning content must be an array")),
+        };
+
+        let mut matched_streamed = 0usize;
+        for (content_index, part_value) in parts.iter().enumerate() {
+            let part = part_value
+                .as_object()
+                .ok_or_else(|| invalid_response("content part must be an object"))?;
+            let part_type = part
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_response("content part is missing type"))?;
+            if part_type != "reasoning_text" {
+                return Err(invalid_response(
+                    "unexpected part type in reasoning item content",
+                ));
+            }
+            let text = part
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_response("malformed reasoning_text part"))?;
+            let item_id = item.get("id").and_then(Value::as_str).ok_or_else(|| {
+                invalid_response("reasoning item with content parts is missing id")
+            })?;
+            validate_item_id(item_id)?;
+            let key = PartKey {
+                output_index,
+                content_index: u64::try_from(content_index)
+                    .map_err(|_| invalid_response("content index overflow"))?,
+                item_id: item_id.to_owned(),
+            };
+            self.check_reasoning_against_stream(&key, text)?;
+            if self.parts.contains_key(&key) {
+                matched_streamed += 1;
+            }
+        }
+
+        Ok(matched_streamed)
     }
 
     fn reconcile_message_item(
@@ -1000,13 +1161,15 @@ impl SseDecoder {
                 }
             }
             ItemKind::Reasoning => {
-                if self
+                let matched = self.reconcile_reasoning_item(output_index, item)?;
+                let expected = self
                     .parts
                     .keys()
-                    .any(|key| key.output_index == output_index)
-                {
+                    .filter(|key| key.output_index == output_index)
+                    .count();
+                if matched != expected {
                     return Err(invalid_response(
-                        "reasoning output item contradicts streamed text parts at same index",
+                        "streamed reasoning part is missing from finalized output item",
                     ));
                 }
             }
@@ -1978,14 +2141,17 @@ mod tests {
         }
 
         let benign_events = format!(
-            "{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}",
             sse_lf(json!({"type": "response.created", "response": {"status": "in_progress"}})),
             sse_lf(json!({"type": "response.queued", "response": {"status": "queued"}})),
             sse_lf(
                 json!({"type": "response.reasoning_summary_part.added", "item_id": "rs_1", "output_index": 0, "summary_index": 0, "part": {"type": "summary_text", "text": ""}})
             ),
             sse_lf(
-                json!({"type": "response.reasoning_text.delta", "item_id": "rs_1", "output_index": 0, "content_index": 0, "delta": "thinking"})
+                json!({"type": "response.reasoning_text.delta", "item_id": "rs_1", "output_index": 0, "content_index": 0, "delta": "think"})
+            ),
+            sse_lf(
+                json!({"type": "response.reasoning_text.delta", "item_id": "rs_1", "output_index": 0, "content_index": 0, "delta": "ing"})
             ),
             sse_lf(
                 json!({"type": "response.output_text.annotation.added", "item_id": "msg_1", "output_index": 1, "content_index": 0, "annotation_index": 0})
@@ -1997,7 +2163,7 @@ mod tests {
             sse_lf(delta_for("msg_1", 1, 0, "ok")),
             sse_lf(completed_output(
                 vec![
-                    json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+                    json!({"type": "reasoning", "id": "rs_1", "summary": [], "content": [{"type": "reasoning_text", "text": "thinking"}]}),
                     message_output("msg_1", "ok")
                 ],
                 3,
@@ -2025,5 +2191,350 @@ mod tests {
                 ProviderError::UnsupportedCapability("refusal output")
             );
         }
+    }
+
+    fn reasoning_item(id: &str, text: &str) -> Value {
+        json!({
+            "type": "reasoning",
+            "id": id,
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": text}],
+        })
+    }
+
+    fn reasoning_delta(item_id: &str, output_index: u64, content_index: u64, delta: &str) -> Value {
+        json!({
+            "type": "response.reasoning_text.delta",
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": content_index,
+            "delta": delta,
+        })
+    }
+
+    fn reasoning_part_lifecycle_events(item_id: &str, text: &str) -> String {
+        format!(
+            "{}{}{}{}{}{}",
+            sse_lf(json!({
+                "type": "response.output_item.added", "output_index": 0,
+                "item": {"type": "reasoning", "id": item_id, "summary": [], "content": []}
+            })),
+            sse_lf(json!({
+                "type": "response.content_part.added", "item_id": item_id, "output_index": 0, "content_index": 0,
+                "part": {"type": "reasoning_text", "text": ""}
+            })),
+            sse_lf(reasoning_delta(item_id, 0, 0, &text[..text.len() / 2])),
+            sse_lf(reasoning_delta(item_id, 0, 0, &text[text.len() / 2..])),
+            sse_lf(json!({
+                "type": "response.reasoning_text.done", "item_id": item_id, "output_index": 0, "content_index": 0,
+                "text": text
+            })),
+            sse_lf(json!({
+                "type": "response.content_part.done", "item_id": item_id, "output_index": 0, "content_index": 0,
+                "part": {"type": "reasoning_text", "text": text}
+            })),
+        )
+    }
+
+    #[tokio::test]
+    async fn deepseek_reasoning_content_lifecycle_streams_only_answer_and_matches_terminal() {
+        let reasoning_text = "先想🌊一下";
+        let split_at = "先想".len();
+        let events = vec![
+            json!({"type": "response.created", "sequence_number": 0, "response": {"status": "in_progress"}}),
+            json!({
+                "type": "response.output_item.added", "output_index": 0, "sequence_number": 1,
+                "item": {"type": "reasoning", "id": "rs_1", "summary": [], "content": []}
+            }),
+            json!({
+                "type": "response.content_part.added", "item_id": "rs_1", "output_index": 0, "content_index": 0,
+                "part": {"type": "reasoning_text", "text": ""}
+            }),
+            reasoning_delta("rs_1", 0, 0, &reasoning_text[..split_at]),
+            reasoning_delta("rs_1", 0, 0, &reasoning_text[split_at..]),
+            json!({
+                "type": "response.reasoning_text.done", "item_id": "rs_1", "output_index": 0, "content_index": 0,
+                "text": reasoning_text
+            }),
+            json!({
+                "type": "response.content_part.done", "item_id": "rs_1", "output_index": 0, "content_index": 0,
+                "part": {"type": "reasoning_text", "text": reasoning_text}
+            }),
+            json!({
+                "type": "response.output_item.done", "output_index": 0,
+                "item": reasoning_item("rs_1", reasoning_text)
+            }),
+            json!({
+                "type": "response.output_item.added", "output_index": 1,
+                "item": {"id": "msg_1", "type": "message", "role": "assistant", "content": []}
+            }),
+            json!({
+                "type": "response.content_part.added", "item_id": "msg_1", "output_index": 1, "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": []}
+            }),
+            delta_for("msg_1", 1, 0, "O"),
+            delta_for("msg_1", 1, 0, "K"),
+            done_for("msg_1", 1, 0, "OK"),
+            json!({
+                "type": "response.content_part.done", "item_id": "msg_1", "output_index": 1, "content_index": 0,
+                "part": {"type": "output_text", "text": "OK", "annotations": []}
+            }),
+            json!({
+                "type": "response.output_item.done", "output_index": 1,
+                "item": message_output("msg_1", "OK")
+            }),
+            completed_output(
+                vec![
+                    reasoning_item("rs_1", reasoning_text),
+                    message_output("msg_1", "OK"),
+                ],
+                11,
+                29,
+            ),
+        ];
+        let mut lifecycle: String = events.into_iter().map(sse_lf).collect();
+        lifecycle.push_str("data: [DONE]\n\n");
+
+        let bytes = lifecycle.as_bytes();
+        for split in [0, 1, 17, 128, bytes.len() / 3, bytes.len() - 1, bytes.len()] {
+            let (text, terminal) = collect_bytes(&[&bytes[..split], &bytes[split..]]).await;
+            assert_eq!(text, "OK", "split at {split}");
+            let completion = terminal.unwrap_or_else(|e| panic!("split {split} failed: {e}"));
+            assert_eq!(completion.finish_reason, FinishReason::Stop);
+            assert_eq!(
+                completion.usage,
+                Some(TokenUsage {
+                    input_tokens: 11,
+                    output_tokens: 29
+                })
+            );
+        }
+
+        let without_done_marker = lifecycle.strip_suffix("data: [DONE]\n\n").unwrap();
+        let (text, terminal) = collect_bytes(&[without_done_marker.as_bytes()]).await;
+        assert_eq!(text, "OK");
+        assert!(terminal.is_ok());
+
+        let empty_reasoning_with_unstreamed_empty_part = sse_lf(completed_output(
+            vec![reasoning_item("rs_2", ""), message_output("msg_1", "hi")],
+            2,
+            3,
+        ));
+        let combined = format!(
+            "{}{}",
+            sse_lf(delta_for("msg_1", 1, 0, "hi")),
+            empty_reasoning_with_unstreamed_empty_part
+        );
+        let (text, terminal) = collect_bytes(&[combined.as_bytes()]).await;
+        assert_eq!(text, "hi");
+        assert!(terminal.is_ok());
+    }
+
+    #[tokio::test]
+    async fn reasoning_incomplete_without_visible_answer_and_multiple_parts_reconcile() {
+        let mut body = String::new();
+        for (content_index, text) in [(0u64, "alpha"), (1u64, "beta")] {
+            body.push_str(&sse_lf(reasoning_delta("rs_1", 0, content_index, text)));
+            body.push_str(&sse_lf(json!({
+                "type": "response.content_part.done", "item_id": "rs_1", "output_index": 0, "content_index": content_index,
+                "part": {"type": "reasoning_text", "text": text}
+            })));
+        }
+        body.push_str(&sse_lf(json!({
+            "type": "response.incomplete",
+            "response": {
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [{
+                    "type": "reasoning", "id": "rs_1", "summary": [],
+                    "content": [
+                        {"type": "reasoning_text", "text": "alpha"},
+                        {"type": "reasoning_text", "text": "beta"}
+                    ]
+                }],
+                "usage": {"input_tokens": 12, "output_tokens": 64}
+            }
+        })));
+        let (text, terminal) = collect_bytes(&[body.as_bytes()]).await;
+        assert!(text.is_empty());
+        let completion = terminal.unwrap();
+        assert_eq!(completion.finish_reason, FinishReason::MaxTokens);
+        assert_eq!(
+            completion.usage,
+            Some(TokenUsage {
+                input_tokens: 12,
+                output_tokens: 64
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_disagreement_omission_and_identity_confusion_fail_without_visible_leak() {
+        let valid_prefix = reasoning_part_lifecycle_events("rs_1", "secret thought");
+        let completed_with_wrong_reasoning = sse_lf(completed_output(
+            vec![
+                reasoning_item("rs_1", "different thought"),
+                message_output("msg_1", "ok"),
+            ],
+            3,
+            4,
+        ));
+        let omitted_reasoning_content = sse_lf(completed_output(
+            vec![
+                json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+                message_output("msg_1", "ok"),
+            ],
+            3,
+            4,
+        ));
+        let unstreamed_reasoning = sse_lf(completed_output(
+            vec![reasoning_item("rs_never", "not streamed")],
+            1,
+            1,
+        ));
+
+        for tail in [completed_with_wrong_reasoning, omitted_reasoning_content] {
+            let body = format!("{valid_prefix}{tail}");
+            let (text, terminal) = collect_bytes(&[body.as_bytes()]).await;
+            assert!(text.is_empty());
+            assert!(matches!(terminal, Err(ProviderError::InvalidResponse(_))));
+        }
+
+        let (text, terminal) = collect_bytes(&[unstreamed_reasoning.as_bytes()]).await;
+        assert!(text.is_empty());
+        assert!(matches!(terminal, Err(ProviderError::InvalidResponse(_))));
+
+        let bad_events = [
+            sse_lf(json!({
+                "type": "response.reasoning_text.done", "item_id": "rs_1", "output_index": 0, "content_index": 0,
+                "text": "wrong"
+            })),
+            sse_lf(json!({
+                "type": "response.content_part.done", "item_id": "rs_1", "output_index": 0, "content_index": 0,
+                "part": {"type": "reasoning_text", "text": "wrong"}
+            })),
+            sse_lf(reasoning_delta("rs_1", 0, 0, "late")),
+            sse_lf(json!({
+                "type": "response.reasoning_text.done", "item_id": "rs_1", "output_index": 0, "content_index": 0,
+                "text": "secret thought"
+            })),
+            sse_lf(
+                json!({"type": "response.reasoning_text.delta", "item_id": "rs_1", "output_index": 0, "content_index": 0}),
+            ),
+            sse_lf(
+                json!({"type": "response.reasoning_text.delta", "item_id": "rs_1", "output_index": 0, "content_index": 64, "delta": "x"}),
+            ),
+            sse_lf(json!({
+                "type": "response.content_part.done", "item_id": "rs_1", "output_index": 0, "content_index": 0,
+                "part": {"type": "reasoning_text", "text": "secret thought"}
+            })),
+            sse_lf(json!({
+                "type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1", "summary": [], "content": [{"type": "reasoning_text", "text": "secret thought"}]}
+            })),
+        ];
+        for event in bad_events {
+            let body = format!("{valid_prefix}{event}");
+            let (text, terminal) = collect_bytes(&[body.as_bytes()]).await;
+            assert!(text.is_empty());
+            assert!(
+                matches!(terminal, Err(ProviderError::InvalidResponse(_))),
+                "expected InvalidResponse for {event}"
+            );
+        }
+
+        let reasoning_part_on_message_item = sse_lf(json!({
+            "type": "response.content_part.added", "item_id": "msg_1", "output_index": 0, "content_index": 0,
+            "part": {"type": "reasoning_text", "text": ""}
+        }));
+        let message_item_added = sse_lf(json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"id": "msg_1", "type": "message", "content": []}
+        }));
+        let (_, terminal) =
+            collect_bytes(&[
+                format!("{message_item_added}{reasoning_part_on_message_item}").as_bytes(),
+            ])
+            .await;
+        assert!(matches!(terminal, Err(ProviderError::InvalidResponse(_))));
+
+        let text_delta_on_reasoning_item = format!(
+            "{}{}",
+            sse_lf(json!({
+                "type": "response.output_item.added", "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1", "summary": []}
+            })),
+            sse_lf(delta_for("rs_1", 0, 0, "leak")),
+        );
+        let (text, terminal) = collect_bytes(&[text_delta_on_reasoning_item.as_bytes()]).await;
+        assert!(text.is_empty());
+        assert!(matches!(terminal, Err(ProviderError::InvalidResponse(_))));
+
+        let reasoning_output_text_part = sse_lf(completed_output(
+            vec![json!({
+                "type": "reasoning", "id": "rs_1", "summary": [],
+                "content": [{"type": "output_text", "text": ""}]
+            })],
+            1,
+            1,
+        ));
+        let (_, terminal) = collect_bytes(&[reasoning_output_text_part.as_bytes()]).await;
+        assert!(matches!(terminal, Err(ProviderError::InvalidResponse(_))));
+
+        let completed_first = sse_lf(completed_output(
+            vec![json!({"type": "reasoning", "id": "rs_1", "summary": []})],
+            1,
+            1,
+        ));
+        let after_terminal = format!(
+            "{}{}",
+            completed_first,
+            sse_lf(reasoning_delta("rs_1", 0, 0, "late"))
+        );
+        let (_, terminal) = collect_bytes(&[after_terminal.as_bytes()]).await;
+        assert!(matches!(
+            terminal,
+            Err(ProviderError::InvalidResponse(
+                "output event arrived after terminal event"
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn reasoning_metadata_and_byte_bounds_are_enforced_independently_of_visible_text() {
+        let long_id = "r".repeat(MAX_ITEM_ID_BYTES + 1);
+        let long_id_event = sse_lf(reasoning_delta(&long_id, 0, 0, "x"));
+        let (tx, _rx) = StreamDeltaSender::channel(16);
+        let mut decoder = SseDecoder::new(true);
+        assert!(decoder.push(long_id_event.as_bytes(), &tx).await.is_err());
+        assert!(decoder.parts.is_empty());
+        assert_eq!(decoder.part_metadata_bytes, 0);
+        assert_eq!(decoder.reasoning_bytes, 0);
+        assert_eq!(decoder.text_bytes, 0);
+
+        let mut decoder = SseDecoder::new(true);
+        let mut reasoning_body = String::new();
+        let piece = "x".repeat(64 * 1024);
+        for _ in 0..(MAX_STREAM_OUTPUT_BYTES / piece.len()) {
+            reasoning_body.push_str(&sse_lf(reasoning_delta("rs_big", 0, 0, &piece)));
+        }
+        for chunk in reasoning_body.as_bytes().chunks(32 * 1024) {
+            assert!(!decoder.push(chunk, &tx).await.unwrap());
+        }
+        assert_eq!(decoder.reasoning_bytes, MAX_STREAM_OUTPUT_BYTES);
+        assert_eq!(decoder.text_bytes, 0);
+
+        let overflow = sse_lf(reasoning_delta("rs_big", 0, 0, "y"));
+        let error = decoder.push(overflow.as_bytes(), &tx).await.unwrap_err();
+        assert_eq!(
+            error,
+            ProviderError::InvalidResponse("stream reasoning text exceeds byte limit")
+        );
+        assert_eq!(decoder.reasoning_bytes, MAX_STREAM_OUTPUT_BYTES);
+        assert_eq!(decoder.text_bytes, 0);
+
+        let (text, terminal) = collect_bytes(&[long_id_event.as_bytes()]).await;
+        assert!(text.is_empty());
+        assert!(matches!(terminal, Err(ProviderError::InvalidResponse(_))));
     }
 }
